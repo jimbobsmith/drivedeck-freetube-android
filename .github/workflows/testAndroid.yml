@@ -40,14 +40,14 @@ jobs:
 
     - name: Set Version Number Variable
       id: versionNumber
-      uses: actions/github-script@v6
+      uses: actions/github-script@v9
       with:
         result-encoding: string
         script: |
           return '${{ steps.pkg.outputs.version }}-test-${{ github.run_number }}'
     - name: Set App ID Variable
       id: appId
-      uses: actions/github-script@v6
+      uses: actions/github-script@v9
       with:
         result-encoding: string
         script: |
