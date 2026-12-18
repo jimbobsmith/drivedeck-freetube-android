@@ -45,7 +45,7 @@ jobs:
 
     - name: Set Version Number Variable
       id: versionNumber
-      uses: actions/github-script@v6
+      uses: actions/github-script@v9
       with:
         result-encoding: string
         script: |
@@ -56,7 +56,7 @@ jobs:
 
     - name: Set App ID Variable
       id: appId
-      uses: actions/github-script@v6
+      uses: actions/github-script@v9
       with:
         result-encoding: string
         script: |
