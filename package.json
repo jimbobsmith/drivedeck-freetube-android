@@ -61,7 +61,7 @@
     "@seald-io/nedb": "https://github.com/MarmadileManteater/nedb.git",
     "autolinker": "^4.1.5",
     "bgutils-js": "^4.0.3",
-    "dompurify": "^3.4.17",
+    "dompurify": "^3.5.1",
     "electron-context-menu": "^5.1.0",
     "googlevideo": "^4.1.1",
     "marked": "^18.1.2",
