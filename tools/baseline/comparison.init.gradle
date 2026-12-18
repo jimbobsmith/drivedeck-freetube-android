@@ -1,0 +1,19 @@
+// For :app:assembleDebug only. Keep release and production builds untouched.
+gradle.beforeProject { project ->
+    if (project.path == ':app') {
+        project.pluginManager.withPlugin('com.android.application') {
+            project.androidComponents.finalizeDsl { android ->
+                if (android.defaultConfig.applicationId != 'io.freetubeapp.freetube') {
+                    throw new GradleException('Check the upstream package before building the DD comparison APK.')
+                }
+                android.defaultConfig.applicationId = 'com.drivedeck.freetube.test'
+                android.sourceSets.getByName('debug').res.srcDir(
+                    new File(project.rootDir, '../tools/baseline/res')
+                )
+            }
+            project.androidComponents.beforeVariants(
+                project.androidComponents.selector().withBuildType('release')
+            ) { variant -> variant.enable = false }
+        }
+    }
+}
