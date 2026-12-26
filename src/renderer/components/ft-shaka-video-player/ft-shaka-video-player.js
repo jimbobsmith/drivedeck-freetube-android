@@ -32,7 +32,7 @@ import {
 } from '../../helpers/utils'
 import { MANIFEST_TYPE_SABR } from '../../helpers/player/SabrManifestParser'
 import { setupSabrScheme } from '../../helpers/player/SabrSchemePlugin'
-import { STATE_BUFFERING, STATE_PAUSED, STATE_PLAYING, updateMediaSessionState } from '../../helpers/android/media-session'
+import { attachMediaSession } from '../../helpers/android/media-session'
 import android from 'android'
 
 /** @typedef {import('../../helpers/sponsorblock').SponsorBlockCategory} SponsorBlockCategory */
@@ -133,6 +133,9 @@ export default defineComponent({
       type: String,
       default: ''
     },
+    channelName: { type: String, default: '' },
+    durationSeconds: { type: Number, default: 0 },
+    audioRequest: Boolean,
     thumbnail: {
       type: String,
       default: ''
@@ -268,7 +271,7 @@ export default defineComponent({
 
     /** @type {import('vue').ComputedRef<boolean>} */
     const autoplayVideos = computed(() => {
-      return store.getters.getAutoplayVideos
+      return props.audioRequest || store.getters.getAutoplayVideos
     })
 
     /** @type {import('vue').ComputedRef<boolean>} */
@@ -2817,29 +2820,14 @@ export default defineComponent({
     const mediaPause = () => {
       video.value.pause()
     }
-    let updateBufferInterval = null
+    let detachSession
 
     onMounted(async () => {
       const videoElement = video.value
       if (process.env.IS_ANDROID) {
         window.addEventListener('media-play', mediaPlay)
         window.addEventListener('media-pause', mediaPause)
-        videoElement.addEventListener('play', () => {
-          android.enableKeepScreenOn()
-          updateMediaSessionState(STATE_PLAYING)
-        })
-        videoElement.addEventListener('pause', () => {
-          android.disableKeepScreenOn()
-          updateMediaSessionState(STATE_PAUSED)
-        })
-        videoElement.addEventListener('timeupdate', () => {
-          updateMediaSessionState(videoElement.paused ? STATE_PAUSED : STATE_PLAYING, Math.floor(videoElement.currentTime * 1000))
-        })
-        updateBufferInterval = setInterval(() => {
-          if (videoElement.buffered.length === 0) {
-            updateMediaSessionState(videoElement.paused ? STATE_PAUSED : STATE_BUFFERING, Math.floor(videoElement.currentTime * 1000))
-          }
-        }, 0)
+        detachSession = attachMediaSession(videoElement, props, android)
       }
 
       const volume = sessionStorage.getItem('volume')
@@ -3361,7 +3349,7 @@ export default defineComponent({
 
       window.removeEventListener('media-play', mediaPlay)
       window.removeEventListener('media-pause', mediaPause)
-      clearInterval(updateBufferInterval)
+      detachSession?.()
     })
 
     // #endregion tear down

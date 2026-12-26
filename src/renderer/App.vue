@@ -212,6 +212,18 @@ onMounted(async () => {
     }
 
     if (process.env.IS_ANDROID) {
+      function openAudio(videoId) {
+        if (!/^[\w-]{11}$/.test(videoId)) { return }
+        const path = '/watch/' + videoId
+        if (route.path === path && route.query.ddAudio === '1') {
+          window.dispatchEvent(new Event('media-play'))
+        } else {
+          router.push({ path, query: { ddAudio: '1' } })
+        }
+      }
+      window.addEventListener('dd-audio', ({ videoId }) => openAudio(videoId))
+      const initialAudio = new URLSearchParams(location.search).get('ddAudio')
+      if (initialAudio) { openAudio(initialAudio) }
       window.addEventListener('youtube-link', ({ link }) => {
         handleYoutubeLink(link)
       })
@@ -231,7 +243,7 @@ onMounted(async () => {
     }, 500)
   })
 
-  if (route.path === '/') {
+  if (route.path === '/' && !(process.env.IS_ANDROID && location.search.startsWith('?ddAudio='))) {
     router.replace({ path: landingPage.value })
   }
 
@@ -790,3 +802,4 @@ async function getClip(clipId) {
 
 <style src="./themes.css" />
 <style scoped src="./App.css" />
+<style src="./browse.css" />

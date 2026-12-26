@@ -55,9 +55,9 @@ class FreeTubeJavaScriptInterface(
    * @param thumbnail a URL to the thumbnail for the video
    */
   @JavascriptInterface
-  fun createMediaSession(title: String, artist: String, duration: Long = 0, thumbnail: String? = null) {
+  fun createMediaSession(title: String, artist: String, duration: Long, thumbnail: String?, videoId: String) {
     mediaSession
-      .setMetadata(title, artist, duration, thumbnail)
+      .setMetadata(title, artist, duration, thumbnail, videoId)
       .setState(STATE_PAUSED, 0)
       .push()
   }
@@ -66,11 +66,12 @@ class FreeTubeJavaScriptInterface(
    * updates the playback state of a media notification
    */
   @JavascriptInterface
-  fun updateMediaSessionState(state: String?, position: String? = null) {
+  fun updateMediaSessionState(state: String?, position: String?, rate: String?) {
     mediaSession
       .setState(
-        state?.toInt(),
-        position?.toLong()
+        state?.toIntOrNull(),
+        position?.toLongOrNull(),
+        rate?.toFloatOrNull() ?: 1f
       )
   }
 
@@ -86,6 +87,10 @@ class FreeTubeJavaScriptInterface(
         duration,
         art
       )
+  }
+
+  fun releaseMediaSession() {
+    mediaSession.release()
   }
 
   @JavascriptInterface

@@ -46,6 +46,7 @@ class MediaSessionFacade(
   @SuppressLint("MissingPermission")
   fun push() {
     // AFAIK you don't need permission to push a media session notification
+    session.isActive = true
     notificationManager.notify(notificationTag, notificationId, notification)
   }
 
@@ -54,12 +55,13 @@ class MediaSessionFacade(
    * @param givenState the state; should be an Int (as a string because the java bridge)
    * @param givenPosition the position; should be a Long (as a string because the java bridge)
    */
-  fun setState(givenState: Int?, givenPosition: Long? = null): MediaSessionFacade {
+  fun setState(givenState: Int?, givenPosition: Long? = null, rate: Float = 1f): MediaSessionFacade {
+    val previous = state
     if (givenState != null) {
       state = givenState
     }
 
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+    if (state != previous && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
       // recreate media notification
       notification = context.createNotification(session, channelId, state)
       push()
@@ -67,16 +69,18 @@ class MediaSessionFacade(
 
     val statePosition: Long? = givenPosition ?: playbackPosition
     playbackPosition = statePosition
+    val speed = if (state == PlaybackState.STATE_PLAYING) {
+      rate.takeIf { it.isFinite() && it > 0f } ?: 1f
+    } else 0f
     session.setPlaybackState(
       PlaybackState.Builder()
-        .setState(state, statePosition ?: 0, 0.0f)
+        .setState(state, statePosition ?: 0, speed)
         .setActions(
           PlaybackState.ACTION_PLAY_PAUSE or
           PlaybackState.ACTION_PAUSE or
           PlaybackState.ACTION_SKIP_TO_NEXT or
           PlaybackState.ACTION_SKIP_TO_PREVIOUS or
-          PlaybackState.ACTION_PLAY_FROM_MEDIA_ID or
-          PlaybackState.ACTION_PLAY_FROM_SEARCH or
+          PlaybackState.ACTION_PLAY or
           PlaybackState.ACTION_SEEK_TO
         ).build()
     )
@@ -94,17 +98,23 @@ class MediaSessionFacade(
     trackName: String,
     artist: String,
     duration: Long,
-    art: String?
+    art: String?,
+    videoId: String? = null
   ): MediaSessionFacade {
     val metadataBuilder = MediaMetadata.Builder()
+    if (videoId != null && videoId.matches(Regex("[A-Za-z0-9_-]{11}"))) {
+      val publicUrl = "https://www.youtube.com/watch?v=$videoId"
+      metadataBuilder
+        .putString(MediaMetadata.METADATA_KEY_MEDIA_ID, publicUrl)
+        .putString(MediaMetadata.METADATA_KEY_MEDIA_URI, publicUrl)
+    }
 
     if (art != null) {
       try {
         val connection = URL(art).openConnection()
-        connection.connect()
-
-        val input = connection.getInputStream()
-        val bitmapArt = BitmapFactory.decodeStream(input)
+        connection.connectTimeout = 1500
+        connection.readTimeout = 1500
+        val bitmapArt = connection.getInputStream().use { BitmapFactory.decodeStream(it) }
 
         metadataBuilder
           .putBitmap(MediaMetadata.METADATA_KEY_ART, bitmapArt)
@@ -129,6 +139,13 @@ class MediaSessionFacade(
    * cancels the active media notification
    */
   fun cancel() {
-    notificationManager.cancelAll()
+    session.isActive = false
+    session.setMetadata(null)
+    notificationManager.cancel(notificationTag, notificationId)
+  }
+
+  fun release() {
+    cancel()
+    session.release()
   }
 }

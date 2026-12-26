@@ -19,12 +19,23 @@ class MainActivity: FreeTubeActivity() {
     }
   private lateinit var webView: FreeTubeWebView
 
+  // Only the explicit app-to-app handoff selects audio. Ordinary links keep user settings.
+  private fun Intent?.requestedAudioId(): String? {
+    if (this?.action != Intent.ACTION_VIEW ||
+      !getBooleanExtra("com.drivedeck.freetube.extra.AUDIO_ONLY", false)) return null
+    val watch = Regex("https://www[.]youtube[.]com/watch[?]v=([A-Za-z0-9_-]{11})")
+    return watch.matchEntire(dataString ?: return null)?.groupValues?.get(1)
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     webView = FreeTubeWebView(this)
 
     val url = intent?.toYtUrl()
-    val postfix = if (url != null) {
+    val audioId = intent.requestedAudioId()
+    val postfix = if (audioId != null) {
+      "?ddAudio=$audioId"
+    } else if (url != null) {
       "?intent=${url.urlEncode()}"
     } else {
       ""
@@ -69,7 +80,10 @@ class MainActivity: FreeTubeActivity() {
   override fun onNewIntent(intent: Intent?) {
     super.onNewIntent(intent)
     val url = intent?.toYtUrl()
-    if (url != null) {
+    val audioId = intent.requestedAudioId()
+    if (audioId != null) {
+      webView.dispatchEvent("dd-audio", "videoId", audioId)
+    } else if (url != null) {
       webView.dispatchEvent("youtube-link", "link", url)
     }
   }
@@ -104,7 +118,7 @@ class MainActivity: FreeTubeActivity() {
     // stop the keep alive service
     stopService(keepGoingService)
     // cancel media notification (if there is one)
-    webView.jsInterface.cancelMediaNotification()
+    webView.jsInterface.releaseMediaSession()
     // clean up the web view
     webView.destroy()
     // call `super`

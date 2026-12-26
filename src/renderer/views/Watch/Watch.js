@@ -58,10 +58,6 @@ import { useI18n } from 'vue-i18n'
  *   }
  * }} SabrData
  */
-import {
-  createMediaSession
-} from '../../helpers/android/media-session'
-import android from 'android'
 
 const MANIFEST_TYPE_DASH = 'application/dash+xml'
 const MANIFEST_TYPE_HLS = 'application/x-mpegurl'
@@ -230,10 +226,14 @@ export default defineComponent({
     defaultViewingMode: function () {
       return this.$store.getters.getDefaultViewingMode
     },
+    ddAudioOnly() {
+      return process.env.IS_ANDROID && this.$route.query.ddAudio === '1'
+    },
     defaultVideoFormat: function () {
-      return this.$store.getters.getDefaultVideoFormat
+      return this.ddAudioOnly ? 'audio' : this.$store.getters.getDefaultVideoFormat
     },
     autoplayEnabled: function () {
+      if (this.ddAudioOnly) { return false }
       return this.watchingPlaylist ? this.autoplayNextPlaylistVideo : this.autoplayNextRecommendedVideo
     },
     thumbnailPreference: function () {
@@ -351,11 +351,6 @@ export default defineComponent({
     },
     userPlaylistsReady() {
       this.onMountedDependOnLocalStateLoading()
-    },
-    async thumbnail() {
-      if (process.env.IS_ANDROID) {
-        createMediaSession(this.videoTitle, this.channelName, this.videoLengthSeconds * 1000, this.thumbnail)
-      }
     }
   },
   created: function () {
@@ -379,7 +374,6 @@ export default defineComponent({
       window.removeEventListener('media-next', this.mediaNext)
       window.removeEventListener('media-previous', this.mediaPrevious)
       window.removeEventListener('media-seek', this.mediaSeek)
-      android.cancelMediaNotification()
     }
   },
   methods: {
@@ -412,9 +406,10 @@ export default defineComponent({
       }
     },
     mediaSeek({ position }) {
-      this.$refs.player.setCurrentTime(position / 1000)
+      this.$refs.player?.setCurrentTime(position / 1000)
     },
     mediaNext() {
+      if (this.ddAudioOnly) { return }
       this.previousHistoryOffset = 1
       if (this.playlistId != null) {
         // Let `watchVideoPlaylist` handle end of playlist, no countdown needed
@@ -437,6 +432,7 @@ export default defineComponent({
       })
     },
     mediaPrevious() {
+      if (this.ddAudioOnly) { return }
       if (this.playlistId != null) {
         if (this.$refs.watchVideoPlaylist.videoIndexInPlaylistItems === 0) {
           // don't do anything
@@ -1003,6 +999,7 @@ export default defineComponent({
           this.handleActiveFormatUnavailable()
         }
 
+        this.checkAudioRequest()
         this.isLoading = false
         this.updateTitle()
       } catch (err) {
@@ -1194,6 +1191,7 @@ export default defineComponent({
             this.manifestMimeType = MANIFEST_TYPE_DASH
           }
 
+          this.checkAudioRequest()
           this.updateTitle()
 
           this.isLoading = false
@@ -1474,6 +1472,7 @@ export default defineComponent({
     },
 
     handleFormatChange: function (format) {
+      if (this.ddAudioOnly) { return }
       switch (format) {
         case 'dash':
           this.enableDashFormat()
@@ -1679,7 +1678,18 @@ export default defineComponent({
       this.handleActiveFormatUnavailable()
     },
 
+    checkAudioRequest() {
+      if (!this.ddAudioOnly) { return }
+      const combined = this.manifestMimeType === MANIFEST_TYPE_HLS && !this.manifestSrc?.includes('/demuxed/1')
+      if (!this.manifestSrc || this.activeFormat !== 'audio' || combined) {
+        this.errorMessage = this.t('Change Format.Audio formats are not available for this video')
+      }
+    },
     handleActiveFormatUnavailable: function() {
+      if (this.ddAudioOnly) {
+        this.errorMessage = this.t('Change Format.Audio formats are not available for this video')
+        return
+      }
       if (this.isLive || this.isPostLiveDvr) {
         // live streams don't have legacy formats, so only switch between dash and audio
 
