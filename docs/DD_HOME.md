@@ -47,3 +47,30 @@ does not establish playback.
   lock-screen audio, DD playback, pause, seek and resume, matching public ID,
   stale-session rejection, rotation, reconnect and dialogue timing. Verify the
   existing PipePipe installation and its library are unchanged.
+
+## Android 16 emulator comparison, 2026-12-26
+
+The original comparison build at 802756127 rendered watch metadata but returned
+HTTP 403 at zero on Big Buck Bunny for phone audio and tablet video. Tears of
+Steel reproduced on the phone. PipePipe Test 1204 played the first clip on
+the same tablet and paused at 32.65 seconds, 720p60.
+
+The watch page provides metadata. Use a fresh player response for the current
+session, or the combined watch response when the metadata is missing. This
+adapts the upstream FreeTube fix also used by DD desktop #61. Do not reuse
+embedded media URLs. The two offline cases in tests/watch-response.test.mjs
+fail on the old source and pass on the corrected source. Run from repo root
+with Node 24 alongside the Home and Android session tests.
+
+The in-place debug comparison build at 95767eeba kept its version, certificate
+and permissions. Without changing the network, the tablet rendered video,
+paused at 32.20 seconds, and resumed past 56 seconds. DD's phone Play audio
+action launched FreeTube, kept playing in the background, paused at 21.48
+seconds and resumed past 24 seconds. A synthetic subscription survived the
+replacement. A linked display also launched Tears of Steel on the phone.
+The display needs a verified phone media clock to follow it.
+
+These were fresh, muted emulator profiles. Real speakers, A/V alignment,
+physical devices, long playback, and reliable recovery across network changes
+still need field checks. The upstream Android update banner is unrelated to
+this comparison package. Do not use it to update DD FreeTube Test.
