@@ -110,6 +110,7 @@ export default defineComponent({
       startNextVideoInFullwindow: false,
       startNextVideoInPip: false,
       isLoading: true,
+      replayPending: false,
       firstLoad: true,
       useTheatreMode: false,
       videoPlayerLoaded: false,
@@ -2030,34 +2031,33 @@ export default defineComponent({
       this.startNextVideoInPip = uiState.startNextVideoInPip
     },
 
-    async saveWatchProgressForReload() {
-      const timestamp = this.getTimestamp()
-      if (timestamp > 0) {
-        // Reload at the middle should restart at current timestamp
-        try {
-          await this.$router.replace({
+    async replayAt(timestamp) {
+      if (this.replayPending) { return }
+      this.replayPending = true
+      try {
+        if (timestamp > 0) {
+          // The route watcher reloads a changed timestamp. A cancelled navigation
+          // belongs to another item. Only a duplicate needs an explicit reload.
+          const failure = await this.$router.replace({
             path: this.$route.path,
             query: { ...this.$route.query, oneTimeTimestamp: timestamp },
           })
-        } catch (failure) {
-          if (isNavigationFailure(failure, NavigationFailureType.duplicated)) {
-            // Already on route with same timestamp, allow reloadView to run instead
-          } else {
-            throw failure
-          }
+          if (!isNavigationFailure(failure, NavigationFailureType.duplicated)) { return }
         }
+        await this.reloadView()
+      } finally {
+        this.replayPending = false
       }
     },
 
     onManualReloadRequested: throttle(async function () {
-      await this.saveWatchProgressForReload()
-      await this.reloadView()
+      await this.replayAt(this.getTimestamp())
     }, 1000),
 
     async onSabrReloadRequested() {
+      if (this.isLoading || this.errorMessage || this.replayPending) { return }
       showToast('Reloading player according to SABR request')
-      await this.saveWatchProgressForReload()
-      await this.reloadView()
+      await this.replayAt(this.getTimestamp())
     },
 
     ...mapActions([
