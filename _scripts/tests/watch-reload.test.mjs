@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 import test from 'node:test'
 import { createMemoryHistory, createRouter } from 'vue-router'
+import { reloadAfterBuffer } from '../../src/renderer/helpers/player/sabrReload.js'
 
 // Keep Vue and Vue Router real. Stub the renderer-only loaders and native
 // imports so the component's own watcher and event handlers run offline.
@@ -161,4 +162,64 @@ test('do not overwrite a saved point with the empty replacement, or retry the de
   await watch.$router.push('/watch/two')
   await watch.onSabrReloadRequested()
   assert.equal(watch.reloads, 2)
+})
+
+function pendingReload (state = {}) {
+  const video = Object.assign(new EventTarget(), {
+    paused: false, ended: false, played: { length: 1 }, readyState: 4, playbackRate: 1
+  }, state)
+  const controller = new AbortController()
+  let calls = 0
+  reloadAfterBuffer(video, () => { calls++ }, controller.signal)
+  return { video, count: () => calls, fire: name => video.dispatchEvent(new Event(name)), controller }
+}
+
+test('a paused buffer survives a reload request until explicit play and actual depletion', () => {
+  const { video, count, fire } = pendingReload({ paused: true })
+  video.readyState = 2
+  fire('waiting')
+  video.playbackRate = 0
+  fire('ratechange')
+  assert.equal(count(), 0)
+  video.paused = false
+  fire('play')
+  fire('waiting')
+  assert.equal(count(), 1)
+})
+
+test('a working stream drains before a single retry, including after a paused seek', () => {
+  const { video, count, fire } = pendingReload()
+  fire('timeupdate')
+  video.paused = true
+  video.readyState = 1
+  fire('seeked')
+  video.readyState = 3
+  video.paused = false
+  fire('play')
+  assert.equal(count(), 0)
+  video.readyState = 2
+  fire('waiting')
+  fire('timeupdate')
+  assert.equal(count(), 1)
+})
+
+test('metadata-only startup and a stopped Shaka clock cannot wait for progress', () => {
+  assert.equal(pendingReload({ readyState: 1, paused: true, played: { length: 0 } }).count(), 1)
+  assert.equal(pendingReload({ playbackRate: 0 }).count(), 1)
+})
+
+test('natural completion and teardown cancel pending replacements', () => {
+  for (const ended of [true, false]) {
+    const { video, count, controller, fire } = pendingReload()
+    if (ended) {
+      video.ended = true
+      fire('ended')
+      video.ended = false
+    } else {
+      controller.abort()
+    }
+    video.readyState = 1
+    fire('waiting')
+    assert.equal(count(), 0)
+  }
 })

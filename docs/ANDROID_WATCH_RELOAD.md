@@ -32,3 +32,10 @@ Exercise normal playback and audio-only handoff with the comparison build
 from #24. Check History after playing past one minute, including a retry after
 a forced reload. Verify pause, seek, item identity and linked display progress.
 Keep #25 open for actual hardware and intermittent provider failures.
+
+A stream can request a replacement before all buffered frames have played.
+Let the player finish those frames. Keep a paused player paused until Play
+even if that request arrives while paused. Stop waiting when the media
+runs out or Shaka stops its playback clock. Empty startup can retry right
+away. End of media and teardown cancel the pending request. Test a linked
+Pause for 30 seconds before sending Play and check both clocks.
