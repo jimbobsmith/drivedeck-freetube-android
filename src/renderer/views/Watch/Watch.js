@@ -111,6 +111,7 @@ export default defineComponent({
       startNextVideoInPip: false,
       isLoading: true,
       replayPending: false,
+      sabrRecovery: null,
       firstLoad: true,
       useTheatreMode: false,
       videoPlayerLoaded: false,
@@ -393,6 +394,7 @@ export default defineComponent({
 
       // react to route changes...
       this.videoId = this.$route.params.id
+      if (this.sabrRecovery?.id !== this.videoId) { this.sabrRecovery = null }
       this.resetVideoState()
 
       this.firstLoad = true
@@ -1342,6 +1344,8 @@ export default defineComponent({
       if (!this.$refs.player?.hasLoaded) { return }
 
       const currentTime = this.getWatchedProgress()
+      // A replacement player can still be at zero while loading its resume point.
+      if (!currentTime && this.sabrRecovery?.id === this.videoId && this.sabrRecovery.position > 0) { return }
       const payload = {
         videoId: this.videoId,
         watchProgress: currentTime
@@ -2021,7 +2025,7 @@ export default defineComponent({
     },
 
     updatePlaybackRate(newRate) {
-      this.currentPlaybackRate = newRate
+      if (Number.isFinite(newRate) && newRate > 0) { this.currentPlaybackRate = newRate }
     },
 
     destroyPlayer: async function() {
@@ -2029,6 +2033,27 @@ export default defineComponent({
       this.startNextVideoInFullscreen = uiState.startNextVideoInFullscreen
       this.startNextVideoInFullwindow = uiState.startNextVideoInFullwindow
       this.startNextVideoInPip = uiState.startNextVideoInPip
+    },
+
+    onWatchTime(seconds) {
+      this.updateCurrentChapter(seconds)
+      const recovery = this.sabrRecovery
+      if (!recovery || recovery.id !== this.videoId) { return }
+      const player = this.$refs.player
+      // Count small, consecutive advances. Loading metadata, seeking and
+      // restoring the saved position must not replenish the retry budget.
+      if (!player?.hasLoaded || player.isPaused() || !Number.isFinite(seconds)) {
+        recovery.last = null
+        return
+      }
+      const step = seconds - recovery.last
+      if (recovery.last === null || step < 0 || step > 2) {
+        recovery.played = 0
+      } else {
+        recovery.played += step
+      }
+      recovery.last = seconds
+      if (recovery.played >= 15) { this.sabrRecovery = null }
     },
 
     async replayAt(timestamp) {
@@ -2051,13 +2076,34 @@ export default defineComponent({
     },
 
     onManualReloadRequested: throttle(async function () {
-      await this.replayAt(this.getTimestamp())
+      if (this.replayPending) { return }
+      const saved = this.sabrRecovery?.id === this.videoId ? this.sabrRecovery.position : 0
+      this.sabrRecovery = null
+      await this.replayAt(this.getTimestamp() || saved)
     }, 1000),
 
     async onSabrReloadRequested() {
-      if (this.isLoading || this.errorMessage || this.replayPending) { return }
+      if (this.isLoading || this.errorMessage || this.replayPending || this.$route.params.id !== this.videoId) { return }
+      const previous = this.sabrRecovery?.id === this.videoId ? this.sabrRecovery : null
+      const position = this.getTimestamp() || previous?.position || Math.floor(this.startTimeSeconds || 0)
+      const attempts = previous?.attempts ?? 0
+      this.sabrRecovery = { id: this.videoId, position, attempts: attempts + 1, played: 0, last: null }
+      if (attempts >= 2) {
+        // The SABR stream has already aborted. Retire it before offering
+        // the existing Reload Page action, without expiring another video.
+        const route = this.$route
+        this.replayPending = true
+        try {
+          this.handleWatchProgressAutoSaveWhenProgressEnabled()
+          if (this.$refs.player) { await this.destroyPlayer() }
+          if (this.$route === route) { this.errorMessage = this.t('Video.Playback interrupted') }
+        } finally {
+          this.replayPending = false
+        }
+        return
+      }
       showToast('Reloading player according to SABR request')
-      await this.replayAt(this.getTimestamp())
+      await this.replayAt(position)
     },
 
     ...mapActions([

@@ -13,10 +13,22 @@ handle changed routes, reload directly for duplicate timestamps or a zero
 position, and ignore cancelled navigation. Keep per-item audio and playlist
 parameters in the query.
 
-On the previous comparison APK, opening Tears of Steel from History returned
-to about 60 seconds and stalled with a SABR reload notice. A cold retry also
-showed a VM timeout. The test demonstrates the duplicate loads in code.
-Neither the cause of the timeout nor uninterrupted playback past this point
-has been established. Repeat cold, warm and History playback across the
-one-minute boundary before closing #25. Check multiple clips, actual seek
-and pause/resume, then verify the phone session clock on a linked display.
+## Interrupted playback
+
+The first combined comparison advanced beyond 60 seconds, but returning to
+Sintel from History repeatedly restored 142 seconds without sustained playback.
+A new stream can issue another SABR reload even after the preceding operation
+has completed. This is separate from overlapping route requests.
+
+Watch now permits two automatic replacements for the current video. A third
+request retires the failed player and points to the existing Reload Page
+action. A different video, an explicit retry or 15 seconds of advancing media
+time resets the allowance. Seeking, loading paused metadata and a transient
+zero at the start of a replacement do not earn a new allowance. Keep the
+previous resume point through that zero and ignore invalid playback rates.
+No change to accounts, transport, routing or system permissions is needed.
+
+Exercise normal playback and audio-only handoff with the comparison build
+from #24. Check History after playing past one minute, including a retry after
+a forced reload. Verify pause, seek, item identity and linked display progress.
+Keep #25 open for actual hardware and intermittent provider failures.

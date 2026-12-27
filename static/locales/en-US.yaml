@@ -929,6 +929,7 @@ Video:
   Streamed on: Streamed on
   Started streaming on: Started streaming on
   Reload Page: Reload Page
+  Playback interrupted: Playback stopped after two retries. Use Reload Page to try again.
   DeArrow:
     Show Original Details: Show Original Details
     Show Modified Details: Show Modified Details

@@ -1381,6 +1381,7 @@ export default defineComponent({
         )
       }, 1000))
       sabrStream.onReloadOnce(() => {
+        if (sabrAbortController.signal.aborted) { return }
         sabrAbortController.abort()
         emit('player-reload-requested')
       })
@@ -3395,6 +3396,7 @@ export default defineComponent({
      * @returns {Promise<{ startNextVideoInFullscreen: boolean, startNextVideoInFullwindow: boolean, startNextVideoInPip: boolean }>}
      */
     async function destroyPlayer() {
+      sabrAbortController?.abort()
       ignoreErrors = true
 
       let uiState = { startNextVideoInFullscreen: false, startNextVideoInFullwindow: false, startNextVideoInPip: false }
@@ -3421,7 +3423,6 @@ export default defineComponent({
 
       if (process.env.SUPPORTS_LOCAL_API && sabrStream) {
         sabrStream.cleanup()
-        sabrAbortController?.abort()
       }
 
       // shaka-player doesn't clear these itself, which prevents shaka.ui.Overlay from being garbage collected
