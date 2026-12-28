@@ -58,17 +58,7 @@ export async function renameAsync (oldPath, newPath) {
  * @async
  */
 export async function writeFileAsync(file, data, options) {
-  try {
-    let uri = await getFullUri(file)
-    if (uri === null) {
-      const directory = await getCurrentDataDirectory()
-      uri = await directory.createFile(file)
-    }
-    await writeFile(uri, data)
-  } catch (error) {
-    console.warn('NeDB - storage.browser - writeFileAsync:', error)
-    console.warn('An error happened while writing, skip')
-  }
+  await writeDatabase(file, data, false)
 }
 
 /**
@@ -82,18 +72,16 @@ export async function writeFileAsync(file, data, options) {
  * @async
  */
 export async function appendFileAsync(filename, toAppend, options) {
-  // Options do not matter in browser setup
-  try {
-    let uri = await getFullUri(filename)
-    if (uri === null) {
-      const directory = await getCurrentDataDirectory()
-      uri = await directory.createFile(filename)
-    }
-    await writeFile(uri, toAppend, true)
-  } catch (error) {
-    console.warn('NeDB - storage.browser - appendFileAsync:', error)
-    console.warn('An error happened appending to file writing, skip')
+  await writeDatabase(filename, toAppend, true)
+}
+
+async function writeDatabase(filename, data, append) {
+  let uri = await getFullUri(filename)
+  if (uri === null) {
+    const directory = await getCurrentDataDirectory()
+    uri = await directory.createFile(filename)
   }
+  await writeFile(uri, data, append)
 }
 
 /**
@@ -106,18 +94,8 @@ export async function appendFileAsync(filename, toAppend, options) {
  * @async
  */
 export async function readFileAsync(filename, options) {
-  try {
-    const uri = await getFullUri(filename)
-    if (uri === null) {
-      throw new Error('File not found!')
-    }
-    const content = await readFile(uri)
-    return content
-  } catch (error) {
-    console.warn('NeDB - storage.browser - readFileAsync:', error)
-    console.warn('An error happened while reading, skip')
-    return ''
-  }
+  const uri = await getFullUri(filename)
+  return uri === null ? '' : readFile(uri)
 }
 
 /**

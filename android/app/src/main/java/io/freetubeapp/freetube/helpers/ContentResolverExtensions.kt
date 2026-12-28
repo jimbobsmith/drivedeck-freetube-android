@@ -3,17 +3,16 @@ package io.freetubeapp.freetube.helpers
 import android.content.ContentResolver
 import android.net.Uri
 import android.provider.OpenableColumns
+import java.io.IOException
 
 enum class WriteMode {
   Truncate,
   Append
 }
 
-fun ContentResolver.readBytes(uri: Uri): ByteArray? {
-  val stream = openInputStream(uri)
-  val content = stream?.readBytes()
-  stream?.close()
-  return content
+fun ContentResolver.readBytes(uri: Uri): ByteArray {
+  val stream = openInputStream(uri) ?: throw IOException("Could not open input stream")
+  return stream.use { it.readBytes() }
 }
 
 fun ContentResolver.writeBytes(uri: Uri, bytes: ByteArray, writeMode: WriteMode = WriteMode.Truncate) {
@@ -25,10 +24,11 @@ fun ContentResolver.writeBytes(uri: Uri, bytes: ByteArray, writeMode: WriteMode 
         "wa"
       }
   }
-  val stream = openOutputStream(uri, mode)
-  stream?.write(bytes)
-  stream?.flush()
-  stream?.close()
+  val stream = openOutputStream(uri, mode) ?: throw IOException("Could not open output stream")
+  stream.use {
+    it.write(bytes)
+    it.flush()
+  }
 }
 
 fun ContentResolver.getFileName(uri: Uri): String {

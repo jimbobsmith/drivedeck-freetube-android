@@ -118,8 +118,8 @@ class MainActivity: FreeTubeActivity() {
   override fun onDestroy() {
     // stop the keep alive service
     stopService(keepGoingService)
-    // cancel media notification (if there is one)
-    webView.jsInterface.releaseMediaSession()
+    // Stop callbacks to this WebView, leaving queued file writes to finish.
+    webView.jsInterface.release()
     // clean up the web view
     webView.destroy()
     // call `super`

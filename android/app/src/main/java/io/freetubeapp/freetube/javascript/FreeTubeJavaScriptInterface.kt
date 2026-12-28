@@ -23,7 +23,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import org.json.JSONObject
 import java.io.File
-import java.nio.charset.Charset
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 
@@ -45,6 +44,12 @@ class FreeTubeJavaScriptInterface(
     }
   )
   val jsCommunicator: AsyncJSCommunicator = AsyncJSCommunicator(webView)
+  private val storage = StorageQueue(context.applicationContext.mainExecutor) { id, result ->
+    result.fold(
+      onSuccess = { jsCommunicator.resolve(id, it) },
+      onFailure = { jsCommunicator.reject(id, "Storage failed (${it.javaClass.simpleName})") }
+    )
+  }
 
   // region Media Notifications
   /**
@@ -89,7 +94,8 @@ class FreeTubeJavaScriptInterface(
       )
   }
 
-  fun releaseMediaSession() {
+  fun release() {
+    storage.detach()
     mediaSession.release()
   }
 
@@ -158,68 +164,42 @@ class FreeTubeJavaScriptInterface(
    */
   @JavascriptInterface
   fun readFile(uri: String): String {
-    return Promise(coroutineScope) { resolve, reject ->
-      val file = context.resolveAmbiguousUri(uri)
-      if (file != null) {
-        try {
-          resolve(context.contentResolver
-            .readBytes(file.uri)
-            ?.toString(Charset.forName("utf-8")))
-        } catch (ex: Throwable) {
-          reject(ex.stackTraceToString())
-        }
-      } else {
-        reject("File not found from given uri")
-      }
-    }.addJsCommunicator(jsCommunicator)
+    val app = context.applicationContext
+    return storage.submit {
+      val file = requireNotNull(app.resolveAmbiguousUri(uri))
+      // A fresh install has neither a directory preference nor database files.
+      if (uri.startsWith(DATA_DIRECTORY) && !file.exists()) ""
+      else app.contentResolver.readBytes(file.uri).toString(Charsets.UTF_8)
+    }
   }
 
   /**
    * writes a file to storage
    */
-  @OptIn(ExperimentalEncodingApi::class)
   @JavascriptInterface
   fun writeFile(uri: String, content: String): String {
-    return Promise(coroutineScope) { resolve, reject ->
-      val file = context.resolveAmbiguousUri(uri)
-      if (file != null) {
-        val bytes = if (content.startsWith("data:")) {
-          Base64.decode(content.split("base64,")[1])
-        } else {
-          content.toByteArray()
-        }
-        context.contentResolver.writeBytes(
-          file.uri,
-          bytes
-        )
-        resolve("")
-      } else {
-        reject("File not found from given uri")
-      }
-    }.addJsCommunicator(jsCommunicator)
+    return enqueueWrite(uri, content, WriteMode.Truncate)
+  }
+
+  @JavascriptInterface
+  fun appendFile(uri: String, content: String): String {
+    return enqueueWrite(uri, content, WriteMode.Append)
   }
 
   @OptIn(ExperimentalEncodingApi::class)
-  @JavascriptInterface
-  fun appendFile(uri: String, content: String): String {
-    return Promise(coroutineScope) { resolve, reject ->
-      val file = context.resolveAmbiguousUri(uri)
-      if (file != null) {
-        val bytes = if (content.startsWith("data:")) {
-          Base64.decode(content.split("base64,")[1])
-        } else {
-          content.toByteArray()
-        }
-        context.contentResolver.writeBytes(
-          file.uri,
-          bytes,
-          WriteMode.Append
-        )
-        resolve("")
+  private fun enqueueWrite(uri: String, content: String, mode: WriteMode): String {
+    val app = context.applicationContext
+    return storage.submit {
+      val file = requireNotNull(app.resolveAmbiguousUri(uri))
+      val bytes = if (content.startsWith("data:")) {
+        require(content.contains("base64,"))
+        Base64.decode(content.substringAfter("base64,"))
       } else {
-        reject("File not found from given uri")
+        content.toByteArray()
       }
-    }.addJsCommunicator(jsCommunicator)
+      app.contentResolver.writeBytes(file.uri, bytes, mode)
+      ""
+    }
   }
   // endregion
 

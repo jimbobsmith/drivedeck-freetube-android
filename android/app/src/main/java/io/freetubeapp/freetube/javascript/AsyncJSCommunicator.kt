@@ -2,10 +2,11 @@ package io.freetubeapp.freetube.javascript
 
 import android.webkit.WebView
 import io.freetubeapp.freetube.helpers.dispatchEvent
+import java.util.concurrent.ConcurrentHashMap
 
 class AsyncJSCommunicator(givenWebView: WebView) {
   private val webView = givenWebView
-  private var syncMessages: MutableMap<String, String> = HashMap()
+  private val syncMessages = ConcurrentHashMap<String, String>()
 
   /**
    * resolves a js promise given the id
@@ -24,8 +25,6 @@ class AsyncJSCommunicator(givenWebView: WebView) {
   }
 
   fun getSyncMessage(promise: String): String? {
-    val value = syncMessages[promise]
-    syncMessages.remove(promise)
-    return value
+    return syncMessages.remove(promise)
   }
 }
