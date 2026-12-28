@@ -168,6 +168,7 @@ const config = {
       'process.env.IS_ELECTRON': false,
       'process.env.IS_ELECTRON_MAIN': false,
       'process.env.IS_ANDROID': true,
+      'process.env.FT_SABR_DIAGNOSTICS': process.env.FT_SABR_DIAGNOSTICS === '1',
       'process.env.IS_RELEASE': !isDevMode,
       'process.env.SUPPORTS_LOCAL_API': true,
       __VUE_OPTIONS_API__: 'true',

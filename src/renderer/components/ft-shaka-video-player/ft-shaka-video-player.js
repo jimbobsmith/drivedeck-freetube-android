@@ -187,6 +187,7 @@ export default defineComponent({
     'error',
     'loaded',
     'ended',
+    'playback-paused',
     'timeupdate',
     'toggle-autoplay',
     'toggle-theatre-mode',
@@ -656,7 +657,9 @@ export default defineComponent({
         // YouTube uses these values and they seem to work well in FreeTube too,
         // so we might as well use them
         streaming: {
-          bufferingGoal: 180,
+          // Do not chase three minutes of SABR segments on Android while
+          // the first minute is still buffered and playable.
+          bufferingGoal: process.env.IS_ANDROID && props.manifestMimeType === MANIFEST_TYPE_SABR ? 20 : 180,
           rebufferingGoal: 0.02,
           bufferBehind: 300
         },
@@ -1245,6 +1248,12 @@ export default defineComponent({
     function handlePause() {
       stopPowerSaveBlocker()
 
+      const media = video.value
+      if (process.env.IS_ANDROID && hasLoaded.value && !pendingReload.signal.aborted &&
+        media?.paused && media.played.length && !media.ended && !media.seeking) {
+        emit('playback-paused', props.videoId)
+      }
+
       if ('mediaSession' in navigator) {
         navigator.mediaSession.playbackState = 'paused'
       }
@@ -1382,10 +1391,10 @@ export default defineComponent({
           sabrAbortController.signal,
         )
       }, 1000))
-      sabrStream.onReloadOnce(() => {
+      sabrStream.onReloadOnce((terminal) => {
         if (sabrAbortController.signal.aborted) { return }
         sabrAbortController.abort()
-        reloadAfterBuffer(video.value, () => emit('player-reload-requested'), pendingReload.signal)
+        reloadAfterBuffer(video.value, () => emit('player-reload-requested', terminal), pendingReload.signal)
       })
     }
 

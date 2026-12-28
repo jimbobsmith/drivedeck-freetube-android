@@ -51,6 +51,7 @@
           @loaded="handleVideoLoaded"
           @timeupdate="onWatchTime"
           @ended="handleVideoEnded"
+          @playback-paused="onPlaybackPaused"
           @toggle-theatre-mode="useTheatreMode = !useTheatreMode"
           @toggle-autoplay="toggleAutoplay"
           @playback-rate-updated="updatePlaybackRate"
