@@ -40,6 +40,13 @@ runs out or Shaka stops its playback clock. Empty startup can retry right
 away. End of media and teardown cancel the pending request. Test a linked
 Pause for 30 seconds before sending Play and check both clocks.
 
+Shaka immediately schedules another segment when the scheme reports
+`OPERATION_ABORTED`. After signaling Watch to replace or stop a stream,
+keep the failed operation pending without a timer while the buffer drains
+or the viewer stays paused. A seek, player teardown or scheme cleanup
+ends that wait. The offline tests cover the triggering operation, a seek
+while paused and immediate notification on an empty startup failure.
+
 ## One-minute boundary diagnostics
 
 Refs #25. Run `node --test _scripts/tests/*.test.mjs` under Node 24. The

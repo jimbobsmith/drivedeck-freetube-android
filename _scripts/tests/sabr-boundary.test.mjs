@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 import test from 'node:test'
+import { reloadAfterBuffer } from '../../src/renderer/helpers/player/sabrReload.js'
 import { CompositeBuffer, UmpWriter } from 'googlevideo/ump'
 import { MediaHeader, NextRequestPolicy, SabrContextUpdate, SabrError, StreamProtectionStatus, UMPPartId, VideoPlaybackAbrRequest } from 'googlevideo/protos'
 
@@ -16,7 +17,15 @@ async function loadRequest () {
           static Category = { NETWORK: 0 }
           constructor (_, __, code) { super('network'); this.code = code }
         }
-        export default { util: { Error: FakeError } }`,
+        class AbortableOperation {
+          constructor (promise, abort) { this.promise = promise; this.abort = abort }
+          finally (done) { this.promise.then(done, done); return this }
+        }
+        const NetworkingEngine = {
+          registerScheme (_, plugin) { globalThis.testScheme = plugin },
+          unregisterScheme () { delete globalThis.testScheme }
+        }
+        export default { util: { Error: FakeError, AbortableOperation }, net: { NetworkingEngine } }`,
         '../utils': 'export const deepCopy = structuredClone'
       }
       if (!stubs[specifier]) return next(specifier, context)
@@ -35,7 +44,90 @@ async function loadRequest () {
   }
 }
 
-const { doRequest: request, requestReload, policyRetryDelay, createBufferedRange, readCompleteParts } = await loadRequest()
+const { doRequest: request, requestReload, policyRetryDelay, createBufferedRange, readCompleteParts, setupSabrScheme } = await loadRequest()
+
+function playback (t, mediaState) {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 403 }))
+  const player = {
+    getStats: () => ({ estimatedBandwidth: 100 }),
+    getPlaybackRate: () => 1,
+    isAudioOnly: () => true,
+    getVariantTracks: () => []
+  }
+  const media = Object.assign(new EventTarget(), {
+    paused: true, readyState: 4, playbackRate: 1, played: { length: 1 }
+  }, mediaState)
+  const stream = setupSabrScheme({
+    url: 'https://example.invalid/media', poToken: '', ustreamerConfig: '', clientInfo: {}
+  }, () => player, () => null, { value: 0 }, { value: 0 })
+  const reloads = []
+  const controller = new AbortController()
+  stream.onReloadOnce(terminal => {
+    reloadAfterBuffer(media, () => reloads.push(terminal), controller.signal)
+  })
+  const cleanup = () => {
+    controller.abort()
+    stream.cleanup()
+  }
+  t.after(cleanup)
+  const uri = 'sabr:audio?formatId=140-123-&videoFormatId=137-123-&sq=7&startTimeMs=60001'
+  const start = () => globalThis.testScheme(uri, { uris: [uri], retryParameters: { timeout: 500 } }, 1, null, () => {})
+  return { media, start, cleanup, reloads, fetch }
+}
+
+test('a retired segment stays quiet while paused and remains abortable across a seek', async t => {
+  const { media, start, cleanup, reloads, fetch } = playback(t)
+  const first = start()
+  const settled = []
+  first.promise.then(() => settled.push('success'), error => settled.push(error.code))
+  await new Promise(resolve => setImmediate(resolve))
+  // Shaka immediately re-requests a segment rejected with OPERATION_ABORTED.
+  assert.deepEqual(settled, [])
+  assert.deepEqual(reloads, [])
+  await first.abort()
+  await assert.rejects(first.promise, { code: 2 })
+  const second = start()
+  second.promise.catch(error => settled.push(error.code))
+  media.readyState = 1
+  media.dispatchEvent(new Event('seeked'))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(settled, [2])
+  assert.deepEqual(reloads, [])
+  media.paused = false
+  media.dispatchEvent(new Event('play'))
+  assert.deepEqual(reloads, [true])
+  cleanup()
+  await assert.rejects(second.promise, { code: 2 })
+  assert.equal(fetch.mock.callCount(), 1)
+})
+
+test('a terminal startup failure signals Watch immediately and teardown resolves the operation', async t => {
+  const { start, reloads } = playback(t, { readyState: 0, played: { length: 0 } })
+  const operation = start()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(reloads, [true])
+  await operation.abort()
+  await assert.rejects(operation.promise, { code: 2 })
+})
+
+test('exhausting a retry allowance on an active player signals once without a local loop', async t => {
+  const { start, reloads, fetch } = playback(t, { paused: false, readyState: 2 })
+  const buffer = new CompositeBuffer()
+  const writer = new UmpWriter(buffer)
+  writer.write(UMPPartId.STREAM_PROTECTION_STATUS, StreamProtectionStatus.encode({ status: 2, maxRetries: 1 }).finish())
+  writer.write(UMPPartId.NEXT_REQUEST_POLICY, NextRequestPolicy.encode({ targetAudioReadaheadMs: 1000 }).finish())
+  fetch.mock.mockImplementation(async () => new Response(Buffer.concat(buffer.chunks)))
+  const operation = start()
+  const settled = []
+  operation.promise.catch(error => settled.push(error.code))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(fetch.mock.callCount(), 2)
+  assert.deepEqual(reloads, [true])
+  assert.deepEqual(settled, [])
+  await operation.abort()
+  await assert.rejects(operation.promise, { code: 2 })
+  assert.deepEqual(settled, [2])
+})
 
 function scenario (t, delay = 1000) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })

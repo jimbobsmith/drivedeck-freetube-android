@@ -725,6 +725,9 @@ async function doRequest(
  */
 export function setupSabrScheme(sabrData, getPlayer, getManifest, playerWidth, playerHeight) {
   const eventEmitter = new EventEmitterLike()
+  /** @type {Set<() => void>} */
+  const pendingStops = new Set()
+  let disposed = false
 
   /**
    * Caches the init data until the video ends
@@ -909,11 +912,29 @@ export function setupSabrScheme(sabrData, getPlayer, getManifest, playerWidth, p
       cumulativeRetryDueToNextRequestPolicy: 0,
     }
 
-    const pendingRequest = doRequest(opInputs, currentState)
+    // Shaka immediately schedules another segment on OPERATION_ABORTED.
+    // Watch already received the single reload event, but can still be
+    // draining its buffer or waiting for Play. Keep the failed operation
+    // pending until Shaka cancels it (seek/destroy) or the stream closes.
+    /** @type {(() => void) | undefined} */
+    let stop
+    const pendingRequest = doRequest(opInputs, currentState).catch(error => {
+      if (!sabrStreamState.playerReloadRequested || abortStatus.cancelled || disposed) throw error
+      timeoutController?.clearTimeout()
+      return new Promise((_resolve, reject) => {
+        const cancel = () => {
+          pendingStops.delete(cancel)
+          reject(createRecoverableNetworkError(ShakaError.Code.OPERATION_ABORTED, uri, requestType))
+        }
+        stop = cancel
+        pendingStops.add(cancel)
+      })
+    })
 
     const op = new AbortableOperation(pendingRequest, () => {
       abortStatus.cancelled = true
       abortController.abort()
+      stop?.()
       return Promise.resolve()
     })
 
@@ -927,6 +948,9 @@ export function setupSabrScheme(sabrData, getPlayer, getManifest, playerWidth, p
   })
 
   const cleanup = () => {
+    if (disposed) return
+    disposed = true
+    for (const stop of pendingStops) stop()
     shaka.net.NetworkingEngine.unregisterScheme('sabr')
     initDataCache.clear()
   }
