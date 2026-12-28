@@ -46,7 +46,8 @@ const ShakaError = shaka.util.Error
  * @type {object}
  * @property {Map<string, Uint8Array>} initDataCache
  * @property {VideoPlaybackAbrRequest} abrRequest
- * @property {RequestInit} requestInit
+ * @property {number} retries
+ * @property {number} [maxRetries]
  * @property {AbortStatus} abortStatus
  * @property {AbortController} abortController
  * @property {SabrStreamState} sabrStreamState
@@ -63,6 +64,7 @@ const ShakaError = shaka.util.Error
  * @property {Set<number>} activeSabrContextTypes
  * @property {Map<number, SabrContextUpdate>} sabrContexts
  * @property {?NextRequestPolicy} nextRequestPolicy
+ * @property {number} backoffUntil
  * @property {boolean} playerReloadRequested
  * @property {number} requestNumber
  */
@@ -285,7 +287,7 @@ function createTimeoutController(callback, timeoutMs) {
 /**
  * One reload per stream, even when the audio and video requests overlap.
  * @param {CurrentState} state
- * @param {'backoff-count'|'backoff-time'|'policy-limit'|'provider'|'denied'|'upstream-error'} reason
+ * @param {'backoff-count'|'backoff-time'|'policy-limit'|'provider'|'denied'|'upstream-error'|'provider-limit'} reason
  */
 function requestReload(state, reason) {
   if (state.abortController.signal.aborted || state.sabrStreamState.playerReloadRequested) return
@@ -305,7 +307,7 @@ function requestReload(state, reason) {
     if (history.length > 16) history.shift()
   }
   state.abortController.abort()
-  state.eventEmitter.emit('reload', reason === 'denied' || reason === 'upstream-error')
+  state.eventEmitter.emit('reload', reason === 'denied' || reason === 'upstream-error' || reason === 'provider-limit')
 }
 
 /**
@@ -393,14 +395,23 @@ async function doRequest(
 
   try {
     const retries = currentState.cumulativeRetryDueToNextRequestPolicy
-    const delay = currentState.sabrStreamState.nextRequestPolicy?.backoffTimeMs ?? 0
+    const stream = currentState.sabrStreamState
+    const signal = currentState.abortController.signal
     if (retries >= (process.env.IS_ANDROID ? 16 : 100)) {
       requestReload(currentState, 'policy-limit')
-    } else if (delay > 0) {
+    } else if (process.env.IS_ANDROID && retries >= 3 && stream.backoffUntil <= performance.now()) {
+      // Local pacing never consumes the provider wait budget.
+      await waitForRetry(signal, policyRetryDelay(retries))
+    }
+
+    // A parallel response may extend the shared deadline during either wait.
+    // Recheck after every wakeup and charge only each outstanding interval.
+    while (!stream.playerReloadRequested && !signal.aborted) {
+      const delay = Math.ceil(stream.backoffUntil - performance.now())
+      if (delay <= 0) break
+
       currentState.eventEmitter.emit('backoff-requested', { backoffMs: delay })
-      await waitForRetry(currentState.abortController.signal, delay)
-      // The other track can replace nextRequestPolicy while this one sleeps.
-      // Charge this request only for the delay it actually observed.
+      await waitForRetry(signal, delay)
       currentState.timeoutController?.resetTimeoutOnce()
       currentState.cumulativeBackOffTimeMs += delay
       currentState.cumulativeBackOffRequested += 1
@@ -410,18 +421,32 @@ async function doRequest(
       } else if (timeoutMs > 0 && timeoutMs <= currentState.cumulativeBackOffTimeMs + delay) {
         requestReload(currentState, 'backoff-time')
       }
-    } else if (process.env.IS_ANDROID && retries >= 3) {
-      // This is a local delay, not a provider backoff. Do not extend the
-      // segment timeout or consume the provider's three-wait allowance.
-      await waitForRetry(currentState.abortController.signal, policyRetryDelay(retries))
     }
-    if (currentState.sabrStreamState.playerReloadRequested || currentState.abortController.signal.aborted) {
+    if (stream.playerReloadRequested || signal.aborted) {
       throw createRecoverableNetworkError(ShakaError.Code.OPERATION_ABORTED, operationInputs.uri, operationInputs.requestType)
     }
 
-    const sabrURL = new URL(currentState.sabrStreamState.sabrUrl)
-    sabrURL.searchParams.set('rn', String(currentState.sabrStreamState.requestNumber++))
-    response = await fetch(sabrURL.toString(), currentState.requestInit)
+    // Snapshot the shared playback policy and contexts together, after all
+    // waits. No await between the final deadline check and dispatch.
+    const { sabrContexts, unsentSabrContexts } = prepareSabrContexts(stream)
+    const context = currentState.abrRequest.streamerContext
+    context.sabrContexts = sabrContexts
+    context.unsentSabrContexts = unsentSabrContexts
+    const cookie = stream.nextRequestPolicy?.playbackCookie
+    context.playbackCookie = cookie ? PlaybackCookie.encode(cookie).finish() : undefined
+
+    const sabrURL = new URL(stream.sabrUrl)
+    sabrURL.searchParams.set('rn', String(stream.requestNumber++))
+    response = await fetch(sabrURL.toString(), {
+      body: VideoPlaybackAbrRequest.encode(currentState.abrRequest).finish(),
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-protobuf',
+        'accept-encoding': 'identity',
+        accept: 'application/vnd.yt-ump',
+      },
+      signal,
+    })
 
     operationInputs.headersReceived({})
 
@@ -440,6 +465,11 @@ async function doRequest(
             const streamProtectionStatus = decodePart(part, StreamProtectionStatus)
             if (!streamProtectionStatus) break
 
+            // The protobuf decoder also returns zero for an absent maxRetries.
+            // Only a positive value is an explicit ceiling. Never raise it.
+            if (streamProtectionStatus.maxRetries > 0) {
+              currentState.maxRetries = Math.min(currentState.maxRetries ?? Infinity, streamProtectionStatus.maxRetries)
+            }
             if (trace) trace.protection = streamProtectionStatus.status
             if (streamProtectionStatus.status === 3) denied = true
             break
@@ -500,15 +530,19 @@ async function doRequest(
             break
           }
           case UMPPartId.NEXT_REQUEST_POLICY: {
-            const nextRequestPolicy = decodePart(part, NextRequestPolicy)
+            const policy = decodePart(part, NextRequestPolicy)
+            if (!policy || policy.backoffTimeMs < 0) break
 
             shouldRetry = true
             shouldRetryDueToNextRequestPolicy = true
-
-            currentState.sabrStreamState.nextRequestPolicy = nextRequestPolicy
-            currentState.abrRequest.streamerContext.playbackCookie = nextRequestPolicy?.playbackCookie ? PlaybackCookie.encode(nextRequestPolicy.playbackCookie).finish() : undefined
-
-            currentState.abrRequest.streamerContext.backoffTimeMs = nextRequestPolicy?.backoffTimeMs
+            stream.nextRequestPolicy = policy
+            stream.backoffUntil = Math.max(stream.backoffUntil, performance.now() + policy.backoffTimeMs)
+            if (trace) {
+              trace.backoffMs = policy.backoffTimeMs
+              trace.minReadaheadMs = trace.audio ? policy.minAudioReadaheadMs : policy.minVideoReadaheadMs
+              trace.targetReadaheadMs = trace.audio ? policy.targetAudioReadaheadMs : policy.targetVideoReadaheadMs
+              trace.maxTimeSinceLastRequestMs = policy.maxTimeSinceLastRequestMs
+            }
             break
           }
           case UMPPartId.FORMAT_INITIALIZATION_METADATA: {
@@ -601,6 +635,8 @@ async function doRequest(
       atMs: Math.round(performance.now()),
       http: response.status,
       policy: shouldRetryDueToNextRequestPolicy,
+      retries: currentState.retries,
+      maxRetries: currentState.maxRetries ?? null,
       denied,
       upstreamError,
       providerReload,
@@ -633,42 +669,18 @@ async function doRequest(
     // another request for this stream just because a policy was present.
     requestReload(currentState, denied ? 'denied' : upstreamError ? 'upstream-error' : 'provider')
     throw createRecoverableNetworkError(ShakaError.Code.OPERATION_ABORTED, operationInputs.uri, operationInputs.requestType)
+  } else if (currentState.maxRetries !== undefined && currentState.retries >= currentState.maxRetries) {
+    // A fresh automatic player would silently start the provider budget over.
+    requestReload(currentState, 'provider-limit')
+    throw createRecoverableNetworkError(ShakaError.Code.OPERATION_ABORTED, operationInputs.uri, operationInputs.requestType)
   } else if (truncated) {
     throw createRecoverableNetworkError(ShakaError.Code.HTTP_ERROR, operationInputs.uri,
       new Error('Truncated UMP response'), operationInputs.requestType)
   } else if (shouldRetry) {
     if (shouldRetryDueToNextRequestPolicy) {
-      // Only count on actual retry to avoid counting false positive (when segmentComplete
       currentState.cumulativeRetryDueToNextRequestPolicy += 1
     }
-
-    const { sabrContexts, unsentSabrContexts } = prepareSabrContexts(currentState.sabrStreamState)
-
-    currentState.abrRequest.streamerContext.sabrContexts = sabrContexts
-    currentState.abrRequest.streamerContext.unsentSabrContexts = unsentSabrContexts
-
-    let body
-
-    try {
-      body = VideoPlaybackAbrRequest.encode(currentState.abrRequest).finish()
-    } catch (error) {
-      console.error('Invalid VideoPlaybackAbrRequest data', currentState.abrRequest)
-      throw error
-    }
-
-    currentState.requestInit = {
-      body,
-      method: 'POST',
-      headers: {
-        'content-type': 'application/x-protobuf',
-        'accept-encoding': 'identity',
-        accept: 'application/vnd.yt-ump',
-      },
-      signal: currentState.abortController.signal,
-    }
-    currentState.abortStatus.timedOut = false
-
-    currentState.abortStatus.finished = false
+    currentState.retries += 1
     return doRequest(operationInputs, currentState)
   } else if (responseDataChunks.length > 0 && !segmentComplete) {
     throw createRecoverableNetworkError(
@@ -732,6 +744,7 @@ export function setupSabrScheme(sabrData, getPlayer, getManifest, playerWidth, p
     activeSabrContextTypes: new Set(),
     sabrContexts: new Map(),
     nextRequestPolicy: undefined,
+    backoffUntil: 0,
     playerReloadRequested: false,
     requestNumber: 0,
   }
@@ -809,8 +822,6 @@ export function setupSabrScheme(sabrData, getPlayer, getManifest, playerWidth, p
 
     const resolution = streamIsVideo ? parseInt(url.searchParams.get('resolution')) : undefined
 
-    const { sabrContexts, unsentSabrContexts } = prepareSabrContexts(sabrStreamState)
-
     /** @type {VideoPlaybackAbrRequest} */
     const requestData = {
       clientAbrState: {
@@ -835,21 +846,11 @@ export function setupSabrScheme(sabrData, getPlayer, getManifest, playerWidth, p
       streamerContext: {
         poToken,
         clientInfo,
-        sabrContexts,
-        unsentSabrContexts,
-        playbackCookie: sabrStreamState.nextRequestPolicy?.playbackCookie ? PlaybackCookie.encode(sabrStreamState.nextRequestPolicy.playbackCookie).finish() : undefined,
+        sabrContexts: [],
+        unsentSabrContexts: [],
       },
       field1000: [],
       videoPlaybackUstreamerConfig,
-    }
-
-    let body
-
-    try {
-      body = VideoPlaybackAbrRequest.encode(requestData).finish()
-    } catch (error) {
-      console.error('Invalid VideoPlaybackAbrRequest data', requestData)
-      throw error
     }
 
     const sequenceNumber = parseInt(url.searchParams.get('sq'))
@@ -870,18 +871,6 @@ export function setupSabrScheme(sabrData, getPlayer, getManifest, playerWidth, p
     }
 
     const abortController = new AbortController()
-
-    /** @type {RequestInit} */
-    const init = {
-      body,
-      method: 'POST',
-      headers: {
-        'content-type': 'application/x-protobuf',
-        'accept-encoding': 'identity',
-        accept: 'application/vnd.yt-ump',
-      },
-      signal: abortController.signal,
-    }
 
     /**
      * Stores whatever state that should be updated across the whole "session"
@@ -909,7 +898,7 @@ export function setupSabrScheme(sabrData, getPlayer, getManifest, playerWidth, p
     const currentState = {
       initDataCache,
       abrRequest: requestData,
-      requestInit: init,
+      retries: 0,
       abortStatus: abortStatus,
       abortController,
       sabrStreamState,

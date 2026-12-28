@@ -44,9 +44,17 @@ Pause for 30 seconds before sending Play and check both clocks.
 
 Refs #25. Run `node --test _scripts/tests/*.test.mjs` under Node 24. The
 request-loop tests substitute an offline transport, fake timers and Shaka
-errors. A parallel response may replace the shared next-request policy
-during a wait. Count only the original delay, cancel the timer on abort
-and stop stale requests before issuing another fetch.
+errors. The audio and video requests share a deadline measured from each
+valid policy's arrival. Both tracks check it after local and server waits.
+A new instruction may extend a pending wait. Count only the remaining time
+after waking, cancel timers on abort and serialize the current contexts
+and policy together just before dispatch. A malformed policy leaves the
+previous one in place and cannot by itself trigger a retry.
+
+The simultaneous-response test holds both tracks until the later deadline,
+then checks that both requests carry the latest context updates. These
+offline checks cover a race in overlapping requests. The cause of the
+one-minute stall on a single audio track still needs emulator evidence.
 
 For a local Android comparison build only, set `FT_SABR_DIAGNOSTICS=1`
 during `pnpm run pack:android`. The default build disables the trace.
@@ -57,7 +65,11 @@ retry count and one of the following reasons.
 - `provider` indicates a decoded player reload response.
 - `backoff-count` indicates the third wait for the same segment.
 - `backoff-time` indicates the wait budget approaching its timeout.
-- `policy-limit` indicates the per-segment policy retry ceiling.
+- `policy-limit` indicates the per-segment local policy retry ceiling.
+- `provider-limit` ends automatic playback retries after the smallest
+  positive retry limit received for the segment. The decoder returns zero
+  when the field is absent. Zero alone cannot establish an explicit limit.
+- `denied` and `upstream-error` indicate terminal provider responses.
 
 The last 16 events stay in page memory only. The trace does not include
 content identifiers, URLs, request bodies or credentials. Compare the
@@ -96,6 +108,9 @@ Shared YouTube timestamps keep their existing whole-second behavior.
 
 The opt-in diagnostic build also keeps the most recent 32 response summaries
 in memory. They contain numeric timing, HTTP and protection status, track,
-sequence and matching header counts, completion and policy flags. Two flags
+sequence and matching header counts, completion and policy flags. They
+include the current retry count and effective provider ceiling. When a
+policy arrives, they also include its backoff, minimum and target read-ahead
+for the requested track and maximum interval between requests in ms. Two flags
 report direct audio and video URL availability. No link, response content or
 identity is recorded. Keep this build isolated and out of distribution.

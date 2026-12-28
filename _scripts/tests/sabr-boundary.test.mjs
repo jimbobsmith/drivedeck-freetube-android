@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 import test from 'node:test'
 import { CompositeBuffer, UmpWriter } from 'googlevideo/ump'
-import { MediaHeader, NextRequestPolicy, SabrError, StreamProtectionStatus, UMPPartId } from 'googlevideo/protos'
+import { MediaHeader, NextRequestPolicy, SabrContextUpdate, SabrError, StreamProtectionStatus, UMPPartId, VideoPlaybackAbrRequest } from 'googlevideo/protos'
 
 // Exercise the production request loop without a network, player or credentials.
 async function loadRequest () {
@@ -38,17 +38,26 @@ async function loadRequest () {
 const { doRequest: request, requestReload, policyRetryDelay, createBufferedRange, readCompleteParts } = await loadRequest()
 
 function scenario (t, delay = 1000) {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  t.mock.method(performance, 'now', () => Date.now())
   const events = []
   const state = {
     sabrStreamState: {
       nextRequestPolicy: { backoffTimeMs: delay },
+      backoffUntil: delay,
+      activeSabrContextTypes: new Set(),
+      sabrContexts: new Map(),
       sabrUrl: 'https://example.invalid/media',
       requestNumber: 0
     },
     abortController: new AbortController(),
     abortStatus: {},
-    abrRequest: { clientAbrState: { playerTimeMs: '60001' } },
+    abrRequest: {
+      ...VideoPlaybackAbrRequest.decode(new Uint8Array()),
+      clientAbrState: { playerTimeMs: '60001' },
+      streamerContext: {}
+    },
+    retries: 0,
     eventEmitter: { emit: name => events.push(name) },
     cumulativeBackOffTimeMs: 0,
     cumulativeBackOffRequested: 0,
@@ -59,15 +68,67 @@ function scenario (t, delay = 1000) {
   return { state, op, fetch, events }
 }
 
-test('an overlapping response cannot change the time already spent waiting', async t => {
+test('a longer overlapping policy charges only elapsed waits and prevents early dispatch', async t => {
   const { state, op, fetch, events } = scenario(t)
   const pending = request(op, state)
+  t.mock.timers.tick(500)
   state.sabrStreamState.nextRequestPolicy = { backoffTimeMs: 59500 }
-  t.mock.timers.tick(1000)
-  await assert.rejects(pending)
+  state.sabrStreamState.backoffUntil = performance.now() + 59500
+  t.mock.timers.tick(500)
+  await Promise.resolve()
   assert.equal(state.cumulativeBackOffTimeMs, 1000)
-  assert.deepEqual(events, ['backoff-requested'])
-  assert.equal(fetch.mock.callCount(), 1)
+  assert.equal(fetch.mock.callCount(), 0)
+  t.mock.timers.tick(59000)
+  await assert.rejects(pending, { code: 2 })
+  assert.equal(state.cumulativeBackOffTimeMs, 60000)
+  assert.deepEqual(events, ['backoff-requested', 'backoff-requested', 'reload'])
+  assert.equal(fetch.mock.callCount(), 0)
+})
+
+test('a policy received while locally pacing defers dispatch and refreshes the request', async t => {
+  const { state, op, fetch, events } = scenario(t, 0)
+  const env = process.env
+  try {
+    process.env = { ...env, IS_ANDROID: true, FT_SABR_DIAGNOSTICS: false }
+    state.cumulativeRetryDueToNextRequestPolicy = 3
+    const pending = request(op, state)
+    t.mock.timers.tick(150)
+    state.sabrStreamState.nextRequestPolicy = { backoffTimeMs: 500 }
+    state.sabrStreamState.backoffUntil = performance.now() + 500
+    t.mock.timers.tick(100)
+    await Promise.resolve()
+    assert.equal(fetch.mock.callCount(), 0)
+    t.mock.timers.tick(399)
+    assert.equal(fetch.mock.callCount(), 0)
+    state.sabrStreamState.sabrContexts.set(5, { type: 5 })
+    t.mock.timers.tick(1)
+    await assert.rejects(pending, { code: 1 })
+    assert.equal(state.cumulativeBackOffTimeMs, 400)
+    assert.deepEqual(events, ['backoff-requested'])
+    assert.equal(fetch.mock.callCount(), 1)
+    const sent = VideoPlaybackAbrRequest.decode(fetch.mock.calls[0].arguments[1].body)
+    assert.deepEqual(sent.streamerContext.unsentSabrContexts, [5])
+    assert.equal(sent.clientAbrState.playerTimeMs, '60001')
+  } finally {
+    process.env = env
+  }
+})
+
+test('cancelling both tracks during an extended wait prevents either from fetching', async t => {
+  const { state, op, fetch } = scenario(t, 100)
+  const tracks = [state, { ...state, abortController: new AbortController(), abortStatus: {} }]
+  const pending = tracks.map(track => request(op, track))
+  state.sabrStreamState.nextRequestPolicy = { backoffTimeMs: 1000 }
+  state.sabrStreamState.backoffUntil = 1000
+  t.mock.timers.tick(100)
+  await Promise.resolve()
+  for (const track of tracks) {
+    track.abortStatus.cancelled = true
+    track.abortController.abort()
+  }
+  t.mock.timers.tick(1000)
+  await Promise.all(pending.map(result => assert.rejects(result, { code: 2 })))
+  assert.equal(fetch.mock.callCount(), 0)
 })
 
 test('a second track going away during a wait never starts a stale request', async t => {
@@ -282,6 +343,99 @@ test('HTTP refusal retires the stream without parsing the body or replaying it',
   await assert.rejects(request(op, state), { code: 2 })
   assert.deepEqual(events, [['reload', true]])
   assert.equal(fetch.mock.callCount(), 1)
+})
+
+test('two in-flight responses preserve the longest wait and use the latest contexts', async t => {
+  const { state, op, fetch, events } = upstream(t, 'denied')
+  const other = {
+    ...state,
+    abortController: new AbortController(),
+    abortStatus: {},
+    abrRequest: { ...state.abrRequest, streamerContext: {}, clientAbrState: { enabledTrackTypesBitfield: 1 } }
+  }
+  const responses = [Promise.withResolvers(), Promise.withResolvers()]
+  fetch.mock.mockImplementation(() => {
+    const reply = responses.shift()
+    if (!reply) throw new Error('offline')
+    return reply.promise
+  })
+  const [video, audio] = responses
+  const reply = (delay, type) => {
+    const buffer = new CompositeBuffer()
+    const writer = new UmpWriter(buffer)
+    writer.write(UMPPartId.NEXT_REQUEST_POLICY, NextRequestPolicy.encode({ backoffTimeMs: delay }).finish())
+    writer.write(UMPPartId.SABR_CONTEXT_UPDATE, SabrContextUpdate.encode({
+      type, value: Uint8Array.of(1), sendByDefault: false
+    }).finish())
+    return new Response(Buffer.concat(buffer.chunks))
+  }
+  const pending = [request(op, state), request(op, other)]
+  video.resolve(reply(1000, 1))
+  await new Promise(resolve => setImmediate(resolve))
+  t.mock.timers.tick(500)
+  audio.resolve(reply(1500, 2))
+  await new Promise(resolve => setImmediate(resolve))
+  t.mock.timers.tick(500)
+  await Promise.resolve()
+  assert.equal(fetch.mock.callCount(), 2)
+  t.mock.timers.tick(999)
+  assert.equal(fetch.mock.callCount(), 2)
+  t.mock.timers.tick(1)
+  await Promise.all(pending.map(result => assert.rejects(result, { code: 1 })))
+  assert.equal(fetch.mock.callCount(), 4)
+  for (const call of fetch.mock.calls.slice(2)) {
+    const sent = VideoPlaybackAbrRequest.decode(call.arguments[1].body)
+    assert.deepEqual(sent.streamerContext.unsentSabrContexts, [1, 2])
+  }
+  assert.deepEqual(events.map(([_, data]) => data.backoffMs), [1000, 1500, 1000])
+})
+
+test('malformed policy alone cannot erase a valid policy or schedule a retry', async t => {
+  const { events, fetch, op, state } = upstream(t, 'denied')
+  const previous = state.sabrStreamState.nextRequestPolicy
+  const buffer = new CompositeBuffer()
+  new UmpWriter(buffer).write(UMPPartId.NEXT_REQUEST_POLICY, Uint8Array.of(8, 128))
+  fetch.mock.mockImplementation(async () => new Response(Buffer.concat(buffer.chunks)))
+  await assert.rejects(request(op, state), { code: 1 })
+  assert.equal(state.sabrStreamState.nextRequestPolicy, previous)
+  assert.deepEqual(events, [])
+  assert.equal(fetch.mock.callCount(), 1)
+})
+
+test('an explicit retry limit survives a subsequent higher limit and prevents replay', async t => {
+  const { events, fetch, op, state } = upstream(t, 'denied')
+  const env = process.env
+  try {
+    process.env = { ...env, IS_ANDROID: true, FT_SABR_DIAGNOSTICS: true }
+    globalThis.window = {}
+    fetch.mock.mockImplementation(async () => {
+      if (fetch.mock.callCount() > 2) throw new Error('excessive retries')
+      const buffer = new CompositeBuffer()
+      const writer = new UmpWriter(buffer)
+      writer.write(UMPPartId.STREAM_PROTECTION_STATUS, StreamProtectionStatus.encode({
+        status: 2, maxRetries: fetch.mock.callCount() === 1 ? 1 : 99
+      }).finish())
+      writer.write(UMPPartId.NEXT_REQUEST_POLICY, NextRequestPolicy.encode({
+        minVideoReadaheadMs: 1000, targetVideoReadaheadMs: 4000, maxTimeSinceLastRequestMs: 5000
+      }).finish())
+      return new Response(Buffer.concat(buffer.chunks))
+    })
+    await assert.rejects(request(op, state), { code: 2 })
+    assert.equal(fetch.mock.callCount(), 2)
+    assert.deepEqual(events, [['reload', true]])
+    assert.equal(window.ftSabrReloads[0].reason, 'provider-limit')
+    const last = window.ftSabrParts.at(-1)
+    assert.equal(last.maxRetries, 1)
+    assert.equal(last.minReadaheadMs, 1000)
+    assert.equal(last.targetReadaheadMs, 4000)
+    assert.equal(last.maxTimeSinceLastRequestMs, 5000)
+    assert.equal(last.backoffMs, 0)
+    assert.equal(last.retries, 1)
+    assert.ok(Object.values(last).every(value => value === null || ['boolean', 'number'].includes(typeof value)))
+  } finally {
+    delete globalThis.window
+    process.env = env
+  }
 })
 
 test('two UMP parts decode identically for all 128 network chunkings', () => {
