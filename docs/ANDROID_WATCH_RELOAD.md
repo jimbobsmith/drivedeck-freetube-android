@@ -39,3 +39,29 @@ even if that request arrives while paused. Stop waiting when the media
 runs out or Shaka stops its playback clock. Empty startup can retry right
 away. End of media and teardown cancel the pending request. Test a linked
 Pause for 30 seconds before sending Play and check both clocks.
+
+## One-minute boundary diagnostics
+
+Refs #25. Run `node --test _scripts/tests/*.test.mjs` under Node 24. The
+request-loop tests substitute an offline transport, fake timers and Shaka
+errors. A parallel response may replace the shared next-request policy
+during a wait. Count only the original delay, cancel the timer on abort
+and stop stale requests before issuing another fetch.
+
+For a local Android comparison build only, set `FT_SABR_DIAGNOSTICS=1`
+during `pnpm run pack:android`. The default build disables the trace.
+Read `window.ftSabrReloads` in the test WebView. Each entry contains a
+monotonic event time, segment time in ms, wait count and total ms, policy
+retry count and one of the following reasons.
+
+- `provider` indicates a decoded player reload response.
+- `backoff-count` indicates the third wait for the same segment.
+- `backoff-time` indicates the wait budget approaching its timeout.
+- `policy-limit` indicates the existing policy retry ceiling.
+
+The last 16 events stay in page memory only. The trace does not include
+content identifiers, URLs, request bodies or credentials. Compare the
+event with the last buffer end and both media clocks. Separate standalone
+and audio-only sessions and report any direct intent used in place of
+the DD tile. Check sustained progress from before 60 s and a History
+reopen. A seek beyond the boundary alone is insufficient.

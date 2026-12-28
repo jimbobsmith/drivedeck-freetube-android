@@ -279,6 +279,32 @@ function createTimeoutController(callback, timeoutMs) {
 }
 
 /**
+ * One reload per stream, even when the audio and video requests overlap.
+ * @param {CurrentState} state
+ * @param {'backoff-count'|'backoff-time'|'policy-limit'|'provider'} reason
+ */
+function requestReload(state, reason) {
+  if (state.abortController.signal.aborted || state.sabrStreamState.playerReloadRequested) return
+  state.sabrStreamState.playerReloadRequested = true
+  if (process.env.IS_ANDROID && process.env.FT_SABR_DIAGNOSTICS) {
+    // Opt-in test builds only. Keep a short, volatile list of reason codes
+    // and numbers. Never expose URLs, response data or playback identifiers.
+    const history = window.ftSabrReloads ??= []
+    history.push({
+      reason,
+      atMs: Math.round(performance.now()),
+      segmentMs: Number(state.abrRequest.clientAbrState?.playerTimeMs),
+      waits: state.cumulativeBackOffRequested,
+      waitMs: state.cumulativeBackOffTimeMs,
+      retries: state.cumulativeRetryDueToNextRequestPolicy
+    })
+    if (history.length > 16) history.shift()
+  }
+  state.abortController.abort()
+  state.eventEmitter.emit('reload')
+}
+
+/**
  * @param {OperationInputs} operationInputs - readonly
  * @param {CurrentState} currentState - can be updated
  */
@@ -304,35 +330,39 @@ async function doRequest(
   }
 
   try {
-    let shouldReloadDueToBackoffLoop = false
-    if ((currentState.sabrStreamState.nextRequestPolicy?.backoffTimeMs || 0) > 0) {
-      const currentBackoffTimeMs = currentState.sabrStreamState.nextRequestPolicy.backoffTimeMs
-      currentState.eventEmitter.emit('backoff-requested', { backoffMs: currentBackoffTimeMs })
-      // Wait but can be aborted
+    const delay = currentState.sabrStreamState.nextRequestPolicy?.backoffTimeMs ?? 0
+    if (delay > 0) {
+      currentState.eventEmitter.emit('backoff-requested', { backoffMs: delay })
+      const signal = currentState.abortController.signal
       await new Promise((resolve, reject) => {
-        setTimeout(resolve, currentBackoffTimeMs)
-        currentState.abortController.signal.addEventListener('abort', reject)
+        if (signal.aborted) { reject(signal.reason); return }
+        const timer = setTimeout(() => {
+          signal.removeEventListener('abort', cancel)
+          resolve()
+        }, delay)
+        function cancel() {
+          clearTimeout(timer)
+          reject(signal.reason)
+        }
+        signal.addEventListener('abort', cancel, { once: true })
       })
-      // Must reset AFTER waiting to avoid requested aborted
-      // Since long backoff time mostly happens on the start of video playback we only reset timeout once
-      // i.e. backoff time parts received will not reset timeout - counted as video loading issue
+      // The other track can replace nextRequestPolicy while this one sleeps.
+      // Charge this request only for the delay it actually observed.
       currentState.timeoutController?.resetTimeoutOnce()
-
-      currentState.cumulativeBackOffTimeMs += currentState.sabrStreamState.nextRequestPolicy.backoffTimeMs
+      currentState.cumulativeBackOffTimeMs += delay
       currentState.cumulativeBackOffRequested += 1
       const timeoutMs = operationInputs.request.retryParameters.timeout
-      // Detect infinite backoff loop by no. of times requested and cumulative time approaching timeout
-      if (currentState.cumulativeBackOffRequested >= 3 || (timeoutMs > 0 && timeoutMs <= (currentState.cumulativeBackOffTimeMs + currentBackoffTimeMs))) {
-        shouldReloadDueToBackoffLoop = true
+      if (currentState.cumulativeBackOffRequested >= 3) {
+        requestReload(currentState, 'backoff-count')
+      } else if (timeoutMs > 0 && timeoutMs <= currentState.cumulativeBackOffTimeMs + delay) {
+        requestReload(currentState, 'backoff-time')
       }
     }
-    if (shouldReloadDueToBackoffLoop || currentState.cumulativeRetryDueToNextRequestPolicy >= 100) {
-      // Fire fake reload event due to detecting retry loop
-      currentState.sabrStreamState.playerReloadRequested = true
-      if (!currentState.abortController.signal.aborted) {
-        currentState.abortController.abort()
-        currentState.eventEmitter.emit('reload')
-      }
+    if (currentState.cumulativeRetryDueToNextRequestPolicy >= 100) {
+      requestReload(currentState, 'policy-limit')
+    }
+    if (currentState.sabrStreamState.playerReloadRequested || currentState.abortController.signal.aborted) {
+      throw createRecoverableNetworkError(ShakaError.Code.OPERATION_ABORTED, operationInputs.uri, operationInputs.requestType)
     }
 
     const sabrURL = new URL(currentState.sabrStreamState.sabrUrl)
@@ -476,12 +506,7 @@ async function doRequest(
             const reloadPlaybackContext = decodePart(part, ReloadPlaybackContext)
             if (!reloadPlaybackContext) break
 
-            // Whole video cannot be played
-            currentState.sabrStreamState.playerReloadRequested = true
-            if (!currentState.abortController.signal.aborted) {
-              currentState.abortController.abort()
-              currentState.eventEmitter.emit('reload')
-            }
+            requestReload(currentState, 'provider')
             break
           }
           default: {
@@ -501,7 +526,7 @@ async function doRequest(
       }
     }
   } catch (error) {
-    if (currentState.abortStatus.cancelled) {
+    if (currentState.abortStatus.cancelled || currentState.sabrStreamState.playerReloadRequested) {
       throw createRecoverableNetworkError(ShakaError.Code.OPERATION_ABORTED, operationInputs.uri, operationInputs.requestType)
     } else if (currentState.abortStatus.timedOut) {
       throw createRecoverableNetworkError(ShakaError.Code.TIMEOUT, operationInputs.uri, operationInputs.requestType)
