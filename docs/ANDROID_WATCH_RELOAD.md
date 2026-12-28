@@ -82,3 +82,20 @@ provider delays still apply, local waits never reset the timeout and
 teardown cancels a pending wait. Other formats retain the old buffer goal.
 Measure startup, saved seeks on either side of a minute, and prolonged
 playback separately. Never count buffered duration as playback.
+
+## Response boundaries and replay
+
+Use the first and last included one-based media sequence for each Shaka
+buffer range, including rounded exclusive ends. Keep incomplete UMP headers
+and bodies across reads and reject truncated responses and parts over 32 MiB.
+A complete requested segment wins. Without one, explicit refusal or a SABR
+error stops the stream after draining playable media. It takes precedence
+over an accompanying policy and never schedules automatic replay. Internal
+replay uses the fractional position, including after a failed replacement.
+Shared YouTube timestamps keep their existing whole-second behavior.
+
+The opt-in diagnostic build also keeps the most recent 32 response summaries
+in memory. They contain numeric timing, HTTP and protection status, track,
+sequence and matching header counts, completion and policy flags. Two flags
+report direct audio and video URL availability. No link, response content or
+identity is recorded. Keep this build isolated and out of distribution.

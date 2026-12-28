@@ -1384,10 +1384,10 @@ export default defineComponent({
           sabrAbortController.signal,
         )
       }, 1000))
-      sabrStream.onReloadOnce(() => {
+      sabrStream.onReloadOnce((terminal) => {
         if (sabrAbortController.signal.aborted) { return }
         sabrAbortController.abort()
-        reloadAfterBuffer(video.value, () => emit('player-reload-requested'), pendingReload.signal)
+        reloadAfterBuffer(video.value, () => emit('player-reload-requested', terminal), pendingReload.signal)
       })
     }
 

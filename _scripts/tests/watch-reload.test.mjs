@@ -48,7 +48,7 @@ async function setup () {
     async destroyPlayer () { this.destroyed = true },
     $router: router,
     get $route () { return router.currentRoute.value },
-    getTimestamp: () => 59,
+    getWatchedProgress: () => 59,
     reloads: 0,
     async reloadView () { this.reloads++ }
   }
@@ -72,14 +72,14 @@ test('concurrent requests coalesce and a cancelled route never reloads the old i
   await Promise.all([watch.onSabrReloadRequested(), watch.onSabrReloadRequested()])
   assert.equal(watch.reloads, 1)
   watch.$router.beforeEach(() => false)
-  watch.getTimestamp = () => 66
+  watch.getWatchedProgress = () => 66
   await watch.onSabrReloadRequested()
   assert.equal(watch.reloads, 1)
 })
 
 test('manual restart at zero reloads in place, stale stream callbacks are ignored', async () => {
   const watch = await setup()
-  watch.getTimestamp = () => 0
+  watch.getWatchedProgress = () => 0
   await watch.onManualReloadRequested()
   assert.equal(watch.reloads, 1)
   watch.isLoading = true
@@ -93,14 +93,14 @@ test('manual restart at zero reloads in place, stale stream callbacks are ignore
 test('History reloads stop at the saved position and manual retry starts a new attempt', async () => {
   const watch = await setup()
   watch.startTimeSeconds = 142.805
-  watch.getTimestamp = () => 0
+  watch.getWatchedProgress = () => 0
   for (let i = 0; i < 8; i++) await watch.onSabrReloadRequested()
   assert.equal(watch.reloads, 2)
-  assert.equal(watch.$route.query.oneTimeTimestamp, '142')
+  assert.equal(watch.$route.query.oneTimeTimestamp, '142.805')
   assert.equal(watch.errorMessage, 'Video.Playback interrupted')
   await watch.onManualReloadRequested()
   assert.equal(watch.reloads, 3)
-  assert.equal(watch.$route.query.oneTimeTimestamp, '142')
+  assert.equal(watch.$route.query.oneTimeTimestamp, '142.805')
   assert.equal(watch.$route.query.ddAudio, '1')
   assert.equal(watch.$route.query.playlistId, 'abc')
 })
@@ -109,7 +109,7 @@ test('a reset to zero or a seek cannot grant more attempts, actual playback can'
   const watch = await setup()
   watch.$refs.player = { hasLoaded: true, isPaused: () => false }
   await watch.onSabrReloadRequested()
-  watch.getTimestamp = () => 0
+  watch.getWatchedProgress = () => 0
   await watch.onSabrReloadRequested()
   assert.equal(watch.$route.query.oneTimeTimestamp, '59')
   for (const t of [0, 59, 142, 0, 142]) watch.onWatchTime(t)
@@ -121,7 +121,7 @@ test('a reset to zero or a seek cannot grant more attempts, actual playback can'
   await active.onSabrReloadRequested()
   await active.onSabrReloadRequested()
   for (let i = 0; i <= 20; i++) active.onWatchTime(59 + i)
-  active.getTimestamp = () => 79
+  active.getWatchedProgress = () => 79
   await active.onSabrReloadRequested()
   assert.equal(active.reloads, 3)
   assert.equal(active.$route.query.oneTimeTimestamp, '79')
@@ -133,7 +133,7 @@ test('a changed video has its own retry budget and no previous resume position',
   await watch.onSabrReloadRequested()
   await watch.$router.push('/watch/two')
   watch.videoId = 'two'
-  watch.getTimestamp = () => 0
+  watch.getWatchedProgress = () => 0
   await watch.onSabrReloadRequested()
   assert.equal(watch.reloads, 4)
   assert.equal(watch.$route.query.oneTimeTimestamp, undefined)
@@ -154,6 +154,7 @@ test('do not overwrite a saved point with the empty replacement, or retry the de
   watch.canSaveWatchProgress = true
   watch.$refs.player = { hasLoaded: true, getCurrentTime: () => 0 }
   await watch.onSabrReloadRequested()
+  watch.getWatchedProgress = (await loadWatch()).methods.getWatchedProgress
   watch._saveWatchProgress()
   assert.deepEqual(writes, [])
   watch.$refs.player.getCurrentTime = () => 61.25
@@ -222,4 +223,28 @@ test('natural completion and teardown cancel pending replacements', () => {
     fire('waiting')
     assert.equal(count(), 0)
   }
+})
+
+test('terminal response stops immediately and preserves position until an explicit retry', async () => {
+  const watch = await setup()
+  watch.$refs.player = { hasLoaded: true }
+  await watch.onSabrReloadRequested(true)
+  assert.equal(watch.errorMessage, 'Video.Playback unavailable')
+  assert.equal(watch.destroyed, true)
+  assert.equal(watch.reloads, 0)
+  watch.getWatchedProgress = () => 0
+  await watch.onSabrReloadRequested()
+  assert.equal(watch.reloads, 0)
+  await watch.onManualReloadRequested()
+  assert.equal(watch.reloads, 1)
+  assert.equal(watch.$route.query.oneTimeTimestamp, '59')
+})
+
+test('in-app replay keeps the fractional position at the minute boundary', async () => {
+  const watch = await setup()
+  watch.getWatchedProgress = () => 59.812
+  await watch.onSabrReloadRequested()
+  assert.equal(watch.$route.query.oneTimeTimestamp, '59.812')
+  watch.checkIfTimestamp()
+  assert.equal(watch.oneTimeTimestamp, 59.812)
 })

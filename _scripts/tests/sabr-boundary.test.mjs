@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 import test from 'node:test'
+import { CompositeBuffer, UmpWriter } from 'googlevideo/ump'
+import { MediaHeader, NextRequestPolicy, SabrError, StreamProtectionStatus, UMPPartId } from 'googlevideo/protos'
 
 // Exercise the production request loop without a network, player or credentials.
 async function loadRequest () {
@@ -23,7 +25,7 @@ async function loadRequest () {
     load (url, context, next) {
       if (!url.endsWith('/SabrSchemePlugin.js')) return next(url, context)
       const module = next(url, { ...context, format: 'module' })
-      return { ...module, source: module.source + '\nexport { doRequest, requestReload, policyRetryDelay }' }
+      return { ...module, source: module.source + '\nexport { doRequest, requestReload, policyRetryDelay, createBufferedRange, readCompleteParts }' }
     }
   })
   try {
@@ -33,7 +35,7 @@ async function loadRequest () {
   }
 }
 
-const { doRequest: request, requestReload, policyRetryDelay } = await loadRequest()
+const { doRequest: request, requestReload, policyRetryDelay, createBufferedRange, readCompleteParts } = await loadRequest()
 
 function scenario (t, delay = 1000) {
   t.mock.timers.enable({ apis: ['setTimeout'] })
@@ -196,4 +198,129 @@ test('explicit provider delay takes precedence and cancelling local pacing stops
   } finally {
     process.env = env
   }
+})
+
+test('inclusive SABR sequences for exact, rounded, partial and evicted Shaka intervals', () => {
+  // Three references at positions 2, 3, 4. Shaka find excludes the last end.
+  const index = {
+    find: t => t >= 50 ? null : Math.max(2, Math.floor(t / 10)),
+    getNumEvicted: () => 2,
+    getNumReferences: () => 3
+  }
+  for (const [start, end, first, last] of [
+    [20, 30, 3, 3], [20, 30.0004, 3, 3], [29.9996, 40, 4, 4],
+    [30, 39.9996, 4, 4], [25, 31, 3, 4], [25, 50, 3, 5], [30, 50.002, 4, 5]
+  ]) {
+    const range = createBufferedRange({}, { start, end }, index)
+    assert.deepEqual([range.startSegmentIndex, range.endSegmentIndex], [first, last])
+  }
+  assert.equal(createBufferedRange({}, { start: 25, end: 25 }, index), null)
+  assert.equal(createBufferedRange({}, { start: 50, end: 51 }, index), null)
+})
+
+function upstream (t, failure, complete = false) {
+  const { state, op, fetch } = scenario(t, 0)
+  const events = []
+  state.eventEmitter.emit = (...args) => events.push(args)
+  state.abrRequest.streamerContext = {}
+  Object.assign(op, { headersReceived () {}, formatIdString: '140-123-' })
+
+  const buffer = new CompositeBuffer()
+  const writer = new UmpWriter(buffer)
+  const add = (type, message, value) => writer.write(type, message.encode({ ...message.decode(new Uint8Array()), ...value }).finish())
+  add(UMPPartId.NEXT_REQUEST_POLICY, NextRequestPolicy, { targetAudioReadaheadMs: 60000 })
+  if (failure === 'denied') {
+    add(UMPPartId.STREAM_PROTECTION_STATUS, StreamProtectionStatus, { status: 3 })
+  } else {
+    add(UMPPartId.SABR_ERROR, SabrError, { type: 'private test detail', code: 99 })
+  }
+  for (const sequenceNumber of [6, 7]) {
+    add(UMPPartId.MEDIA_HEADER, MediaHeader, {
+      headerId: sequenceNumber, sequenceNumber, formatId: { itag: 140, lastModified: '123', xtags: '' }
+    })
+    writer.write(UMPPartId.MEDIA, Uint8Array.of(sequenceNumber, 10, 11))
+    if (complete || sequenceNumber === 6) writer.write(UMPPartId.MEDIA_END, Uint8Array.of(sequenceNumber))
+  }
+  fetch.mock.mockImplementation(async () => new Response(Buffer.concat(buffer.chunks)))
+  return { events, fetch, op, state }
+}
+
+for (const reason of ['denied', 'upstream-error']) {
+  test(reason + ' beats policy, different completed sequence and partial requested media', async t => {
+    const { events, fetch, op, state } = upstream(t, reason)
+    const env = process.env
+    try {
+      process.env = { ...env, IS_ANDROID: true, FT_SABR_DIAGNOSTICS: true }
+      globalThis.window = {}
+      await assert.rejects(request(op, state), { code: 2 })
+      assert.deepEqual(events, [['reload', true]])
+      assert.equal(fetch.mock.callCount(), 1)
+      assert.equal(window.ftSabrReloads[0].reason, reason)
+      const [part] = window.ftSabrParts
+      assert.ok(part.policy && part.selected && part.data && !part.complete)
+      assert.equal(part.matches, 2)
+      assert.equal(part.lastSeq, 7)
+      assert.equal(JSON.stringify(window).includes('private test detail'), false)
+    } finally {
+      delete globalThis.window
+      process.env = env
+    }
+  })
+}
+
+test('complete requested media wins over an accompanying policy and error', async t => {
+  const { events, fetch, op, state } = upstream(t, 'upstream-error', true)
+  const { data } = await request(op, state)
+  assert.deepEqual([...data], [10, 11])
+  assert.equal(fetch.mock.callCount(), 1)
+  assert.deepEqual(events, [])
+})
+
+test('HTTP refusal retires the stream without parsing the body or replaying it', async t => {
+  const { events, fetch, op, state } = upstream(t, 'denied')
+  fetch.mock.mockImplementation(async () => new Response('private detail', { status: 403 }))
+  await assert.rejects(request(op, state), { code: 2 })
+  assert.deepEqual(events, [['reload', true]])
+  assert.equal(fetch.mock.callCount(), 1)
+})
+
+test('two UMP parts decode identically for all 128 network chunkings', () => {
+  const bytes = [1, 1, 97, 2, 3, 98, 99, 100]
+  for (let mask = 0; mask < 128; mask++) {
+    let tail = new CompositeBuffer()
+    const parts = []
+    let start = 0
+    for (let i = 0; i < bytes.length; i++) {
+      if ((mask & (1 << i)) === 0 && i < bytes.length - 1) continue
+      tail.append(Uint8Array.from(bytes.slice(start, i + 1)))
+      tail = readCompleteParts(tail, ({ type, data }) => parts.push([type, ...Buffer.concat(data.chunks)]))
+      start = i + 1
+    }
+    assert.equal(tail.getLength(), 0)
+    assert.deepEqual(parts, [[1, 97], [2, 98, 99, 100]])
+  }
+})
+
+test('split multi-byte headers, partial bodies and oversized lengths are bounded', () => {
+  const buffer = new CompositeBuffer()
+  new UmpWriter(buffer).write(345, new Uint8Array(450))
+  let tail = new CompositeBuffer()
+  const parts = []
+  for (const byte of Buffer.concat(buffer.chunks)) {
+    tail.append(Uint8Array.of(byte))
+    tail = readCompleteParts(tail, part => parts.push([part.type, part.size]))
+  }
+  assert.deepEqual(parts, [[345, 450]])
+  assert.throws(() => readCompleteParts(new CompositeBuffer([Uint8Array.of(1, 240, 255, 255, 255, 255)]), () => {}), RangeError)
+})
+
+test('truncated EOF cannot turn an earlier policy into a new request', async t => {
+  const { events, fetch, op, state } = upstream(t, 'denied')
+  const buffer = new CompositeBuffer()
+  new UmpWriter(buffer).write(UMPPartId.NEXT_REQUEST_POLICY, Uint8Array.of(8, 1))
+  buffer.append(Uint8Array.of(1, 4, 91))
+  fetch.mock.mockImplementation(async () => new Response(Buffer.concat(buffer.chunks)))
+  await assert.rejects(request(op, state), { code: 1 })
+  assert.deepEqual(events, [])
+  assert.equal(fetch.mock.callCount(), 1)
 })

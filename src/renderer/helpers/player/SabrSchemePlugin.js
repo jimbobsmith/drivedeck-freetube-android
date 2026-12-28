@@ -76,7 +76,7 @@ const ShakaError = shaka.util.Error
  * @typedef SabrStream
  * @type {object}
  * @property {(cb: ({backoffMs: number}) => void) => void} onBackoffRequested
- * @property {(cb: () => void) => void} onReloadOnce
+ * @property {(cb: (terminal: boolean) => void) => void} onReloadOnce
  * @property {() => void | undefined} cleanup
  */
 
@@ -99,18 +99,20 @@ function formatIdFromString(str) {
  * @param {shaka.media.SegmentIndex} segmentIndex
  */
 function createBufferedRange(formatId, buffered, segmentIndex) {
-  let endSegmentIndex = segmentIndex.find(buffered.end)
-  if (endSegmentIndex == null) {
-    // Using Last end time will get `null` in `segmentIndex.find`
-    endSegmentIndex = segmentIndex.getNumReferences() - 1
-  }
+  // Shaka positions are zero-based. Both parsers use sq=position+1.
+  // TimeRanges.end is exclusive. Snap sub-millisecond rounding at either
+  // edge before selecting the first and last overlapping media sequences.
+  const tolerance = Math.min(0.0005, (buffered.end - buffered.start) / 2)
+  const first = segmentIndex.find(buffered.start + tolerance)
+  const last = segmentIndex.find(buffered.end - tolerance)
+  if (first == null || !(buffered.end > buffered.start)) return null
 
   return {
     formatId,
     startTimeMs: String(Math.round(buffered.start * 1000)),
     durationMs: String(Math.round((buffered.end - buffered.start) * 1000)),
-    startSegmentIndex: segmentIndex.find(buffered.start),
-    endSegmentIndex: endSegmentIndex,
+    startSegmentIndex: first + 1,
+    endSegmentIndex: last == null ? segmentIndex.getNumEvicted() + segmentIndex.getNumReferences() : last + 1,
   }
 }
 
@@ -167,7 +169,8 @@ function fillBufferedRanges(player, manifest, audioFormatsActive, streamIsVideo,
       bufferedRanges.push(createFullBufferRange(audioFormatId))
     } else {
       for (const buffered of bufferedInfo.audio) {
-        bufferedRanges.push(createBufferedRange(audioFormatId, buffered, audioSegmentIndex))
+        const range = createBufferedRange(audioFormatId, buffered, audioSegmentIndex)
+        if (range) bufferedRanges.push(range)
       }
     }
 
@@ -188,7 +191,8 @@ function fillBufferedRanges(player, manifest, audioFormatsActive, streamIsVideo,
           videoSegmentIndex = activeManifestVariant.video.segmentIndex
         }
 
-        bufferedRanges.push(createBufferedRange(videoFormatId, buffered, videoSegmentIndex))
+        const range = createBufferedRange(videoFormatId, buffered, videoSegmentIndex)
+        if (range) bufferedRanges.push(range)
       }
     }
   }
@@ -281,7 +285,7 @@ function createTimeoutController(callback, timeoutMs) {
 /**
  * One reload per stream, even when the audio and video requests overlap.
  * @param {CurrentState} state
- * @param {'backoff-count'|'backoff-time'|'policy-limit'|'provider'} reason
+ * @param {'backoff-count'|'backoff-time'|'policy-limit'|'provider'|'denied'|'upstream-error'} reason
  */
 function requestReload(state, reason) {
   if (state.abortController.signal.aborted || state.sabrStreamState.playerReloadRequested) return
@@ -301,7 +305,7 @@ function requestReload(state, reason) {
     if (history.length > 16) history.shift()
   }
   state.abortController.abort()
-  state.eventEmitter.emit('reload')
+  state.eventEmitter.emit('reload', reason === 'denied' || reason === 'upstream-error')
 }
 
 /**
@@ -330,6 +334,28 @@ function waitForRetry(signal, delay) {
 }
 
 /**
+ * UmpReader.read() can return undefined for both an empty tail and a
+ * partial header. Keep the full tail until the header AND payload fit.
+ * @param {CompositeBuffer} buffer
+ * @param {Parameters<UmpReader['read']>[0]} accept
+ */
+function readCompleteParts(buffer, accept) {
+  while (buffer.getLength()) {
+    const reader = new UmpReader(buffer)
+    const [type, offset] = reader.readVarInt(0)
+    if (type < 0) break
+    const [size, start] = reader.readVarInt(offset)
+    if (size < 0) break
+    if (size > 32 * 1024 * 1024) throw new RangeError('Oversized UMP part')
+    if (!buffer.canReadBytes(start, size)) break
+    const { extractedBuffer: data, remainingBuffer } = buffer.split(start).remainingBuffer.split(size)
+    accept({ type, size, data })
+    buffer = remainingBuffer
+  }
+  return buffer
+}
+
+/**
  * @param {OperationInputs} operationInputs - readonly
  * @param {CurrentState} currentState - can be updated
  */
@@ -338,16 +364,27 @@ async function doRequest(
   currentState,
 ) {
   let response
-  /** @type {CompositeBuffer | null} */
-  let chunkedDataBuffer = null
+  let chunkedDataBuffer = new CompositeBuffer()
   /** @type {Uint8Array[]} */
   const responseDataChunks = []
   let segmentComplete = false
   let shouldRetry = false
   let shouldRetryDueToNextRequestPolicy = false
 
-  let invalidPoToken = false
-  let error
+  let denied = false
+  let upstreamError = false
+  let providerReload = false
+  const trace = process.env.IS_ANDROID && process.env.FT_SABR_DIAGNOSTICS
+    ? {
+        audio: currentState.abrRequest.clientAbrState.enabledTrackTypesBitfield === 1,
+        seq: operationInputs.isInit ? 0 : operationInputs.sequenceNumber,
+        headers: 0,
+        matches: 0,
+        lastSeq: null,
+        selected: false,
+        protection: null,
+      }
+    : null
 
   if (currentState.sabrStreamState.playerReloadRequested) {
     // Multiple requests might be issued at the same time, other requests should abort themselves once reload requested
@@ -391,32 +428,27 @@ async function doRequest(
     const { itag, lastModified, xtags } = formatIdFromString(operationInputs.formatIdString)
     let mediaHeaderId
 
-    const reader = response.body.getReader()
-    let readObj = await reader.read()
+    denied = [401, 403, 429].includes(response.status)
+    const reader = denied ? null : response.body?.getReader()
+    let readObj = reader ? await reader.read() : { done: true }
 
     while (!readObj.done && !currentState.abortStatus.finished) {
-      if (chunkedDataBuffer) {
-        chunkedDataBuffer.append(readObj.value)
-      } else {
-        chunkedDataBuffer = new CompositeBuffer([readObj.value])
-      }
-
-      const remainingData = new UmpReader(chunkedDataBuffer).read((part) => {
+      chunkedDataBuffer.append(readObj.value)
+      chunkedDataBuffer = readCompleteParts(chunkedDataBuffer, (part) => {
         switch (part.type) {
           case UMPPartId.STREAM_PROTECTION_STATUS: {
             const streamProtectionStatus = decodePart(part, StreamProtectionStatus)
             if (!streamProtectionStatus) break
 
-            if (streamProtectionStatus.status === 3) {
-              invalidPoToken = true
-            }
+            if (trace) trace.protection = streamProtectionStatus.status
+            if (streamProtectionStatus.status === 3) denied = true
             break
           }
           case UMPPartId.SABR_ERROR: {
             const sabrError = decodePart(part, SabrError)
             if (!sabrError) break
 
-            error = `SABR Error: type: ${sabrError.type}, code: ${sabrError.code}`
+            upstreamError = true
             break
           }
           case UMPPartId.SABR_REDIRECT: {
@@ -432,29 +464,35 @@ async function doRequest(
               const mediaHeader = decodePart(part, MediaHeader)
               if (!mediaHeader) break
 
+              if (trace) trace.headers++
               if (
-                mediaHeader.formatId.itag === itag &&
+                mediaHeader.formatId?.itag === itag &&
                 mediaHeader.formatId.lastModified === lastModified &&
                 mediaHeader.formatId.xtags === xtags
               ) {
+                if (trace) {
+                  trace.matches++
+                  trace.lastSeq = mediaHeader.sequenceNumber
+                }
                 if (operationInputs.isInit && mediaHeader.isInitSeg) {
                   mediaHeaderId = mediaHeader.headerId
                 } else if (!operationInputs.isInit && mediaHeader.sequenceNumber === operationInputs.sequenceNumber) {
                   mediaHeaderId = mediaHeader.headerId
                 }
               }
+              if (trace) trace.selected = mediaHeaderId !== undefined
             }
 
             break
           }
           case UMPPartId.MEDIA: {
-            if (mediaHeaderId === part.data.getUint8(0)) {
+            if (part.size > 1 && mediaHeaderId === part.data.getUint8(0)) {
               responseDataChunks.push(...part.data.split(1).remainingBuffer.chunks)
             }
             break
           }
           case UMPPartId.MEDIA_END: {
-            if (mediaHeaderId === part.data.getUint8(0)) {
+            if (part.size > 0 && mediaHeaderId === part.data.getUint8(0)) {
               segmentComplete = true
               currentState.abortStatus.finished = true
               currentState.abortController.abort()
@@ -523,7 +561,7 @@ async function doRequest(
             const reloadPlaybackContext = decodePart(part, ReloadPlaybackContext)
             if (!reloadPlaybackContext) break
 
-            requestReload(currentState, 'provider')
+            providerReload = true
             break
           }
           default: {
@@ -533,12 +571,6 @@ async function doRequest(
       })
 
       if (!currentState.abortStatus.finished) {
-        if (remainingData) {
-          chunkedDataBuffer = remainingData.data
-        } else {
-          chunkedDataBuffer = null
-        }
-
         readObj = await reader.read()
       }
     }
@@ -558,7 +590,28 @@ async function doRequest(
     throw createRecoverableNetworkError(ShakaError.Code.TIMEOUT, operationInputs.uri, operationInputs.requestType)
   }
 
-  if (responseDataChunks.length > 0 && segmentComplete) {
+  const complete = responseDataChunks.length > 0 && segmentComplete
+  const truncated = !segmentComplete && chunkedDataBuffer.getLength() > 0
+  if (trace) {
+    // A short numeric trace in diagnostic builds only. Never retain UMP
+    // contents, server strings, URLs, playback IDs or request configuration.
+    const recent = window.ftSabrParts ??= []
+    recent.push({
+      ...trace,
+      atMs: Math.round(performance.now()),
+      http: response.status,
+      policy: shouldRetryDueToNextRequestPolicy,
+      denied,
+      upstreamError,
+      providerReload,
+      truncated,
+      data: responseDataChunks.length > 0,
+      complete
+    })
+    if (recent.length > 32) recent.shift()
+  }
+
+  if (complete) {
     const data = /** @__NOINLINE__ */ concatenateChunks(responseDataChunks)
 
     if (operationInputs.isInit) {
@@ -575,6 +628,14 @@ async function doRequest(
       fromCache: false,
       originalRequest: operationInputs.request,
     }
+  } else if (denied || upstreamError || providerReload) {
+    // A provider failure can accompany NEXT_REQUEST_POLICY. Never issue
+    // another request for this stream just because a policy was present.
+    requestReload(currentState, denied ? 'denied' : upstreamError ? 'upstream-error' : 'provider')
+    throw createRecoverableNetworkError(ShakaError.Code.OPERATION_ABORTED, operationInputs.uri, operationInputs.requestType)
+  } else if (truncated) {
+    throw createRecoverableNetworkError(ShakaError.Code.HTTP_ERROR, operationInputs.uri,
+      new Error('Truncated UMP response'), operationInputs.requestType)
   } else if (shouldRetry) {
     if (shouldRetryDueToNextRequestPolicy) {
       // Only count on actual retry to avoid counting false positive (when segmentComplete
@@ -609,22 +670,6 @@ async function doRequest(
 
     currentState.abortStatus.finished = false
     return doRequest(operationInputs, currentState)
-  } else if (invalidPoToken) {
-    throw new ShakaError(
-      ShakaError.Severity.CRITICAL,
-      ShakaError.Category.NETWORK,
-      ShakaError.Code.HTTP_ERROR,
-      operationInputs.uri,
-      new Error('Invalid PO token'),
-      operationInputs.requestType,
-    )
-  } else if (error) {
-    throw createRecoverableNetworkError(
-      ShakaError.Code.HTTP_ERROR,
-      operationInputs.uri,
-      new Error(error),
-      operationInputs.requestType,
-    )
   } else if (responseDataChunks.length > 0 && !segmentComplete) {
     throw createRecoverableNetworkError(
       ShakaError.Code.HTTP_ERROR,

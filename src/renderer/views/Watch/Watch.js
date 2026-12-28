@@ -967,6 +967,13 @@ export default defineComponent({
               videoInfo.info.streaming_data?.server_abr_streaming_url &&
               videoInfo.info.player_config.media_common_config.media_ustreamer_request_config
             ) {
+              if (process.env.IS_ANDROID && process.env.FT_SABR_DIAGNOSTICS) {
+                const formats = result.streaming_data.adaptive_formats
+                window.ftDashAvailable = {
+                  audio: formats.some(format => format.has_audio && !!format.url),
+                  video: formats.some(format => format.has_video && !!format.url)
+                }
+              }
               const storyboards = storyboard
                 ? [{
                     templateUrl: storyboard.template_url,
@@ -1471,8 +1478,10 @@ export default defineComponent({
     },
 
     checkIfTimestamp: function () {
-      const oneTimeTimestamp = parseInt(this.$route.query.oneTimeTimestamp)
-      this.oneTimeTimestamp = isNaN(oneTimeTimestamp) || oneTimeTimestamp < 0 ? null : oneTimeTimestamp
+      // Internal replay anchors can fall just before a segment boundary.
+      // Keep shared YouTube timestamps on the existing whole-second path.
+      const oneTimeTimestamp = Number(this.$route.query.oneTimeTimestamp)
+      this.oneTimeTimestamp = Number.isFinite(oneTimeTimestamp) && oneTimeTimestamp > 0 ? oneTimeTimestamp : null
 
       const timestamp = parseInt(this.$route.query.timestamp)
       this.timestamp = isNaN(timestamp) || timestamp < 0 ? null : timestamp
@@ -2056,6 +2065,13 @@ export default defineComponent({
       if (recovery.played >= 15) { this.sabrRecovery = null }
     },
 
+    getReplayPosition() {
+      const current = this.getWatchedProgress()
+      if (Number.isFinite(current) && current > 0) return current
+      if (this.sabrRecovery?.id === this.videoId && this.sabrRecovery.position > 0) return this.sabrRecovery.position
+      return this.startTimeSeconds || 0
+    },
+
     async replayAt(timestamp) {
       if (this.replayPending) { return }
       this.replayPending = true
@@ -2077,18 +2093,18 @@ export default defineComponent({
 
     onManualReloadRequested: throttle(async function () {
       if (this.replayPending) { return }
-      const saved = this.sabrRecovery?.id === this.videoId ? this.sabrRecovery.position : 0
+      const saved = this.getReplayPosition()
       this.sabrRecovery = null
-      await this.replayAt(this.getTimestamp() || saved)
+      await this.replayAt(saved)
     }, 1000),
 
-    async onSabrReloadRequested() {
+    async onSabrReloadRequested(terminal = false) {
       if (this.isLoading || this.errorMessage || this.replayPending || this.$route.params.id !== this.videoId) { return }
       const previous = this.sabrRecovery?.id === this.videoId ? this.sabrRecovery : null
-      const position = this.getTimestamp() || previous?.position || Math.floor(this.startTimeSeconds || 0)
+      const position = this.getReplayPosition()
       const attempts = previous?.attempts ?? 0
       this.sabrRecovery = { id: this.videoId, position, attempts: attempts + 1, played: 0, last: null }
-      if (attempts >= 2) {
+      if (terminal || attempts >= 2) {
         // The SABR stream has already aborted. Retire it before offering
         // the existing Reload Page action, without expiring another video.
         const route = this.$route
@@ -2096,7 +2112,9 @@ export default defineComponent({
         try {
           this.handleWatchProgressAutoSaveWhenProgressEnabled()
           if (this.$refs.player) { await this.destroyPlayer() }
-          if (this.$route === route) { this.errorMessage = this.t('Video.Playback interrupted') }
+          if (this.$route === route) {
+            this.errorMessage = terminal ? this.t('Video.Playback unavailable') : this.t('Video.Playback interrupted')
+          }
         } finally {
           this.replayPending = false
         }
