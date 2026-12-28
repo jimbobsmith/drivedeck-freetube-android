@@ -116,3 +116,15 @@ native DASH and HLS manifest presence, and whether a declared audio-only
 or combined progressive source has a URL and a type the WebView supports.
 These booleans do not imply a successful fetch or trigger a format switch. No link, response content or
 identity is recorded. Keep this build isolated and out of distribution.
+
+## Android pause and rapid launches
+
+A real media pause after playback saves a fractional History position when
+automatic saving and History are enabled. Loading, seeking, natural completion,
+teardown, nonpositive positions and stale items are excluded. No timer or
+foreground event starts playback. Test by pausing from DD, allowing the
+History write to finish and reopening the same item in a fresh process.
+
+Each Watch request captures its route and a generation. Older metadata,
+manifest results and failures cannot take over after a later launch, even
+when switching A to B and back to A. Concurrent route changes share teardown.

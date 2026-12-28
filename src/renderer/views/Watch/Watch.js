@@ -86,6 +86,7 @@ export default defineComponent({
     'ft-age-restricted': FtAgeRestricted
   },
   beforeRouteLeave: async function (to, from, next) {
+    this.loadGeneration++
     this.handleRouteChange()
     window.removeEventListener('beforeunload', this.handleWatchProgressAutoSave)
     document.removeEventListener('keydown', this.resetAutoplayInterruptionTimeout)
@@ -113,6 +114,8 @@ export default defineComponent({
       isLoading: true,
       replayPending: false,
       sabrRecovery: null,
+      loadGeneration: 0,
+      retiringPlayer: null,
       firstLoad: true,
       useTheatreMode: false,
       videoPlayerLoaded: false,
@@ -378,6 +381,7 @@ export default defineComponent({
     this.onMountedDependOnLocalStateLoading()
   },
   beforeUnmount() {
+    this.loadGeneration++
     if (process.env.IS_ANDROID) {
       window.removeEventListener('media-next', this.mediaNext)
       window.removeEventListener('media-previous', this.mediaPrevious)
@@ -387,10 +391,11 @@ export default defineComponent({
   },
   methods: {
     async reloadView() {
-      await this.handleRouteChange()
-
+      const current = this.beginVideoLoad()
+      this.handleRouteChange()
       if (this.$refs.player) {
         await this.destroyPlayer()
+        if (!current()) return
       }
 
       // react to route changes...
@@ -568,13 +573,23 @@ export default defineComponent({
       }
     },
 
+    // A video ID is insufficient here. A → B → A and retries of the
+    // same route can each have older promises still in flight.
+    beginVideoLoad() {
+      const generation = ++this.loadGeneration
+      const route = this.$route
+      return () => generation === this.loadGeneration && route === this.$route
+    },
+
     getVideoInformationLocal: async function () {
+      const current = this.beginVideoLoad()
       if (this.firstLoad) {
         this.isLoading = true
       }
 
       try {
         const videoInfo = await getLocalVideoInfo(this.videoId)
+        if (!current()) return
         const { info: result, poToken, clientInfo, adEndTimeUnixMs, contentDisclosures } = videoInfo
         if (process.env.IS_ANDROID && process.env.FT_SABR_DIAGNOSTICS) {
           const media = document.createElement('video')
@@ -993,7 +1008,9 @@ export default defineComponent({
               result.streaming_data.adaptive_formats[0]?.signature_cipher ||
               result.streaming_data.adaptive_formats[0]?.cipher
             ) {
-              this.manifestSrc = await this.createLocalDashManifest(result)
+              const manifest = await this.createLocalDashManifest(result)
+              if (!current()) return
+              this.manifestSrc = manifest
               this.manifestMimeType = MANIFEST_TYPE_DASH
             } else {
               this.manifestSrc = null
@@ -1014,6 +1031,7 @@ export default defineComponent({
         this.isLoading = false
         this.updateTitle()
       } catch (err) {
+        if (!current()) return
         console.error(err)
         if (this.backendPreference === 'local' && this.backendFallback && !err.toString().includes('private') && !err.toString().includes('unavailable')) {
           const errorMessage = this.t('Local API Error (Click to copy)')
@@ -1034,12 +1052,14 @@ export default defineComponent({
     },
 
     getVideoInformationInvidious: function () {
+      const current = this.beginVideoLoad()
       if (this.firstLoad) {
         this.isLoading = true
       }
 
-      invidiousGetVideoInformation(this.videoId)
+      return invidiousGetVideoInformation(this.videoId)
         .then(async result => {
+          if (!current()) return
           if (result.error) {
             throw new Error(result.error)
           }
@@ -1198,7 +1218,9 @@ export default defineComponent({
               })
               ?.projectionType ?? null
 
-            this.manifestSrc = await this.createInvidiousDashManifest(result)
+            const manifest = await this.createInvidiousDashManifest(result)
+            if (!current()) return
+            this.manifestSrc = manifest
             this.manifestMimeType = MANIFEST_TYPE_DASH
           }
 
@@ -1207,6 +1229,7 @@ export default defineComponent({
           this.isLoading = false
         })
         .catch(err => {
+          if (!current()) return
           console.error(err)
           if (process.env.SUPPORTS_LOCAL_API && this.backendPreference === 'invidious' && this.backendFallback) {
             const errorMessage = this.t('Invidious API Error (Click to copy)')
@@ -1335,6 +1358,14 @@ export default defineComponent({
       // Should be called by manual action, settings should be checked in UI
       this._saveWatchProgress()
       showToast(this.t('Video.Watched Progress Saved'))
+    },
+    onPlaybackPaused(id) {
+      // A DD pause can be the last event before Android retires the process.
+      // Preserve the prior resume point on initial load and player teardown.
+      if (id !== this.videoId || id !== this.$route.params.id || this.isLoading ||
+        this.replayPending || this.retiringPlayer || this.errorMessage) return
+      const seconds = this.getWatchedProgress()
+      if (Number.isFinite(seconds) && seconds > 0) this.handleWatchProgressAutoSave()
     },
     handleWatchProgressAutoSave() {
       if (!this.rememberHistory || !this.autosaveWatchedProgress) { return }
@@ -2036,10 +2067,18 @@ export default defineComponent({
     },
 
     destroyPlayer: async function() {
-      const uiState = await this.$refs.player.destroyPlayer()
-      this.startNextVideoInFullscreen = uiState.startNextVideoInFullscreen
-      this.startNextVideoInFullwindow = uiState.startNextVideoInFullwindow
-      this.startNextVideoInPip = uiState.startNextVideoInPip
+      if (this.retiringPlayer) return this.retiringPlayer
+      const player = this.$refs.player
+      this.retiringPlayer = player.destroyPlayer()
+      try {
+        const uiState = await this.retiringPlayer
+        if (this.$refs.player !== player) return
+        this.startNextVideoInFullscreen = uiState.startNextVideoInFullscreen
+        this.startNextVideoInFullwindow = uiState.startNextVideoInFullwindow
+        this.startNextVideoInPip = uiState.startNextVideoInPip
+      } finally {
+        this.retiringPlayer = null
+      }
     },
 
     onWatchTime(seconds) {

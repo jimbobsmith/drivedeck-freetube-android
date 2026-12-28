@@ -12,11 +12,15 @@ async function loadWatch () {
     'export const throttle = fn => fn, showToast = () => {}',
     'export let Utils, YTNodes, calculateColorLuminance, buildChaptersVttFile, buildVTTFileLocally',
     'export let copyToClipboard, extractNumberFromString, formatDurationAsTimestamp, formatNumber',
-    'export let formatSubscriberCount, getLocalesWithFallback, mapLocalLegacyFormat, parseLocalSubscriberCount',
+    'export let formatSubscriberCount, getLocalesWithFallback, mapLocalLegacyFormat',
+    'export const parseLocalSubscriberCount = () => NaN, sortCaptions = x => x',
     'export let parseLocalTextRuns, parseLocalWatchNextVideo, convertInvidiousToLocalFormat',
-    'export let generateInvidiousDashManifestLocally, getProxyUrl, invidiousGetVideoInformation',
-    'export let mapInvidiousLegacyFormat, youtubeImageUrlToInvidious, sortCaptions, MANIFEST_TYPE_SABR, useI18n',
-    'export let createMediaSession, getLocalVideoInfo, streamAvailability'
+    'export let generateInvidiousDashManifestLocally, getProxyUrl',
+    'export const invidiousGetVideoInformation = id => globalThis.getTestVideo(id)',
+    'export const mapInvidiousLegacyFormat = x => x',
+    'export let youtubeImageUrlToInvidious, MANIFEST_TYPE_SABR, useI18n',
+    'export let createMediaSession, streamAvailability',
+    'export const getLocalVideoInfo = id => globalThis.getTestVideo(id)'
   ].join('\n')
   const hooks = registerHooks({
     resolve (specifier, context, next) {
@@ -42,6 +46,7 @@ async function setup () {
   const instance = {
     ...watch.methods,
     videoId: 'one',
+    loadGeneration: 0,
     t: key => key,
     $refs: {},
     videoChapters: [],
@@ -247,4 +252,126 @@ test('in-app replay keeps the fractional position at the minute boundary', async
   assert.equal(watch.$route.query.oneTimeTimestamp, '59.812')
   watch.checkIfTimestamp()
   assert.equal(watch.oneTimeTimestamp, 59.812)
+})
+
+test('pause saves exact progress only for the active item with automatic History enabled', async () => {
+  const watch = await setup()
+  const writes = []
+  const player = { hasLoaded: true, getCurrentTime: () => 61.825 }
+  watch.$refs.player = player
+  watch.getWatchedProgress = (await loadWatch()).methods.getWatchedProgress
+  watch.updateWatchProgress = entry => writes.push(entry)
+  watch.canSaveWatchProgress = true
+  watch.rememberHistory = watch.autosaveWatchedProgress = true
+  watch.onPlaybackPaused('one')
+  watch.onPlaybackPaused('two')
+  for (const flag of ['isLoading', 'replayPending', 'retiringPlayer', 'errorMessage']) {
+    watch[flag] = true
+    watch.onPlaybackPaused('one')
+    watch[flag] = false
+  }
+  for (const flag of ['rememberHistory', 'autosaveWatchedProgress', 'canSaveWatchProgress']) {
+    watch[flag] = false
+    watch.onPlaybackPaused('one')
+    watch[flag] = true
+  }
+  for (const value of [0, -1, NaN, Infinity]) {
+    player.getCurrentTime = () => value
+    watch.onPlaybackPaused('one')
+  }
+  player.getCurrentTime = () => 71
+  await watch.$router.push('/watch/two')
+  watch.onPlaybackPaused('one')
+  assert.deepEqual(writes, [{ videoId: 'one', watchProgress: 61.825 }])
+})
+
+for (const backend of ['Local', 'Invidious']) {
+  test(backend + ' ignores stale success and error after A → B → A', async () => {
+    const watch = await setup()
+    const calls = []
+    globalThis.getTestVideo = id => {
+      const call = Promise.withResolvers()
+      calls.push({ id, ...call })
+      return call.promise
+    }
+    try {
+      const request = () => watch['getVideoInformation' + backend]()
+      const first = request()
+      await watch.$router.push('/watch/two')
+      watch.videoId = 'two'
+      const second = request()
+      await watch.$router.push('/watch/one')
+      watch.videoId = 'one'
+      const third = request()
+      assert.deepEqual(calls.map(x => x.id), ['one', 'two', 'one'])
+      watch.videoTitle = 'latest'
+      watch.isLoading = true
+      watch.thumbnail = 'latest'
+      calls[0].resolve({ title: 'stale' })
+      calls[1].reject(new Error('late failure'))
+      await Promise.all([first, second])
+      assert.equal(watch.videoTitle, 'latest')
+      assert.equal(watch.errorMessage, undefined)
+      assert.equal(watch.isLoading, true)
+      // Simulate another load of the identical route before its completion.
+      watch.beginVideoLoad()
+      calls[2].resolve({ error: 'late' })
+      await third
+      assert.equal(watch.errorMessage, undefined)
+    } finally {
+      delete globalThis.getTestVideo
+    }
+  })
+}
+
+test('a delayed manifest cannot replace a newer same-route stream', async () => {
+  const watch = await setup()
+  const data = Promise.withResolvers()
+  const entered = Promise.withResolvers()
+  Object.assign(watch, {
+    firstLoad: true,
+    hideChapters: true,
+    updateSubscriptionDetails () {},
+    createInvidiousDashManifest () { entered.resolve(); return data.promise },
+    updateTitle () { assert.fail('stale title committed') }
+  })
+  globalThis.getTestVideo = async () => ({
+    authorThumbnails: [],
+    recommendedVideos: [],
+    captions: [],
+    formatStreams: [],
+    videoThumbnails: [{ url: 'fixture' }],
+    adaptiveFormats: [{ url: 'https://example.invalid/?expire=1' }]
+  })
+  try {
+    const request = watch.getVideoInformationInvidious()
+    await Promise.race([entered.promise, request.then(() => assert.fail('manifest never requested'))])
+    const latest = watch.beginVideoLoad()
+    watch.manifestSrc = 'latest'
+    data.resolve('outdated')
+    await request
+    assert.equal(watch.manifestSrc, 'latest')
+    assert.equal(watch.isLoading, true)
+    assert.equal(latest(), true)
+    await watch.$router.push('/watch/two')
+    assert.equal(latest(), false)
+  } finally {
+    delete globalThis.getTestVideo
+  }
+})
+
+test('two latest-route changes retire the shared player only once', async () => {
+  const watch = await setup()
+  const methods = (await loadWatch()).methods
+  const pending = Promise.withResolvers()
+  let destroyed = 0
+  watch.destroyPlayer = methods.destroyPlayer
+  watch.$refs.player = { destroyPlayer () { destroyed++; return pending.promise } }
+  const first = watch.destroyPlayer()
+  const second = watch.destroyPlayer()
+  pending.resolve({ startNextVideoInFullscreen: true })
+  await Promise.all([first, second])
+  assert.equal(destroyed, 1)
+  assert.equal(watch.startNextVideoInFullscreen, true)
+  assert.equal(watch.retiringPlayer, null)
 })

@@ -187,6 +187,7 @@ export default defineComponent({
     'error',
     'loaded',
     'ended',
+    'playback-paused',
     'timeupdate',
     'toggle-autoplay',
     'toggle-theatre-mode',
@@ -1246,6 +1247,12 @@ export default defineComponent({
 
     function handlePause() {
       stopPowerSaveBlocker()
+
+      const media = video.value
+      if (process.env.IS_ANDROID && hasLoaded.value && !pendingReload.signal.aborted &&
+        media?.paused && media.played.length && !media.ended && !media.seeking) {
+        emit('playback-paused', props.videoId)
+      }
 
       if ('mediaSession' in navigator) {
         navigator.mediaSession.playbackState = 'paused'
