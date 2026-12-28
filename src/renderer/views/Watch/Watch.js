@@ -58,10 +58,6 @@ import { useI18n } from 'vue-i18n'
  *   }
  * }} SabrData
  */
-import {
-  createMediaSession
-} from '../../helpers/android/media-session'
-import android from 'android'
 
 const MANIFEST_TYPE_DASH = 'application/dash+xml'
 const MANIFEST_TYPE_HLS = 'application/x-mpegurl'
@@ -179,6 +175,8 @@ export default defineComponent({
       adEndTimeUnixMs: 0,
 
       onMountedRun: false,
+      audioRestartPending: false,
+      audioRetry: null,
 
       // error handling/messages
       /** @type {string|null} */
@@ -232,10 +230,14 @@ export default defineComponent({
     defaultViewingMode: function () {
       return this.$store.getters.getDefaultViewingMode
     },
+    ddAudioOnly() {
+      return process.env.IS_ANDROID && this.$route.query.ddAudio === '1'
+    },
     defaultVideoFormat: function () {
-      return this.$store.getters.getDefaultVideoFormat
+      return this.ddAudioOnly ? 'audio' : this.$store.getters.getDefaultVideoFormat
     },
     autoplayEnabled: function () {
+      if (this.ddAudioOnly) { return false }
       return this.watchingPlaylist ? this.autoplayNextPlaylistVideo : this.autoplayNextRecommendedVideo
     },
     thumbnailPreference: function () {
@@ -353,11 +355,6 @@ export default defineComponent({
     },
     userPlaylistsReady() {
       this.onMountedDependOnLocalStateLoading()
-    },
-    async thumbnail() {
-      if (process.env.IS_ANDROID) {
-        createMediaSession(this.videoTitle, this.channelName, this.videoLengthSeconds * 1000, this.thumbnail)
-      }
     }
   },
   created: function () {
@@ -371,6 +368,10 @@ export default defineComponent({
     this.currentPlaybackRate = this.$store.getters.getDefaultPlayback
   },
   mounted: function () {
+    if (process.env.IS_ANDROID) {
+      window.addEventListener('dd-play-request', this.onAudioRequest)
+      window.addEventListener('dd-audio-retry', this.onAudioRetry)
+    }
     window.addEventListener('media-next', this.mediaNext)
     window.addEventListener('media-previous', this.mediaPrevious)
     window.addEventListener('media-seek', this.mediaSeek)
@@ -378,13 +379,75 @@ export default defineComponent({
   },
   beforeUnmount() {
     if (process.env.IS_ANDROID) {
+      this.clearAudioRetry()
+      window.removeEventListener('dd-play-request', this.onAudioRequest)
+      window.removeEventListener('dd-audio-retry', this.onAudioRetry)
       window.removeEventListener('media-next', this.mediaNext)
       window.removeEventListener('media-previous', this.mediaPrevious)
       window.removeEventListener('media-seek', this.mediaSeek)
-      android.cancelMediaNotification()
     }
   },
   methods: {
+    clearAudioRetry() {
+      const retry = this.audioRetry
+      this.audioRetry = null
+      if (retry?.requestId) window.Android.clearAudioRetry(retry.requestId)
+    },
+
+    async offerAudioRetry(position) {
+      if (!this.ddAudioOnly || !this.errorMessage || this.backendPreference !== 'local' ||
+        this.videoId !== this.$route.params.id || !/^[\w-]{11}$/.test(this.videoId)) return
+      const route = this.$route
+      const generation = this.loadGeneration
+      // Let Vue detach the failed player and its session before Watch owns
+      // the error. Never overwrite a new item or a healthy player.
+      await this.$nextTick()
+      if (route !== this.$route || generation !== this.loadGeneration || this.isLoading ||
+        !this.errorMessage || this.$refs.player || this.audioRetry) return
+      const ms = Math.round(position * 1000)
+      if (!Number.isSafeInteger(ms) || ms < 0) return
+      const duration = Math.round(this.videoLengthSeconds * 1000) || 0
+      const requestId = window.Android.offerAudioRetry(this.videoId, ms, this.videoTitle || 'FreeTube', this.channelName || '', duration)
+      if (requestId > 0) this.audioRetry = { requestId, videoId: this.videoId, position, generation }
+    },
+
+    onAudioRetry({ requestId }) {
+      const retry = this.audioRetry
+      if (!retry || requestId !== retry.requestId || retry.generation !== this.loadGeneration ||
+        !this.errorMessage || this.isLoading || this.$refs.player || !this.ddAudioOnly ||
+        retry.videoId !== this.videoId || retry.videoId !== this.$route.params.id) return
+      return this.onAudioRequest({ detail: retry.videoId })
+    },
+
+    async onAudioRequest({ detail }) {
+      if (!this.ddAudioOnly || detail !== this.videoId || detail !== this.$route.params.id) return
+      if (this.isLoading || this.audioRestartPending || this.replayPending) return
+
+      const player = this.$refs.player
+      if (!this.errorMessage && player) {
+        // A mounted player loading metadata already owns this request.
+        if (player.hasLoaded && player.isPaused()) window.dispatchEvent(new Event('media-play'))
+        return
+      }
+
+      // Watch outlives the failed player and owns its saved position.
+      // A refusal or other non-recoverable error must not become a DD retry.
+      if (this.errorMessage && !this.audioRetry) return
+      const owner = Symbol('audio-restart')
+      this.audioRestartPending = owner
+      try {
+        const retry = this.audioRetry
+        if (retry) {
+          this.clearAudioRetry()
+          this.sabrRecovery = null
+          await this.replayAt(retry.position)
+        } else {
+          await this.onManualReloadRequested()
+        }
+      } finally {
+        if (this.audioRestartPending === owner) this.audioRestartPending = false
+      }
+    },
     async reloadView() {
       await this.handleRouteChange()
 
@@ -415,9 +478,10 @@ export default defineComponent({
       }
     },
     mediaSeek({ position }) {
-      this.$refs.player.setCurrentTime(position / 1000)
+      this.$refs.player?.setCurrentTime(position / 1000)
     },
     mediaNext() {
+      if (this.ddAudioOnly) { return }
       this.previousHistoryOffset = 1
       if (this.playlistId != null) {
         // Let `watchVideoPlaylist` handle end of playlist, no countdown needed
@@ -440,6 +504,7 @@ export default defineComponent({
       })
     },
     mediaPrevious() {
+      if (this.ddAudioOnly) { return }
       if (this.playlistId != null) {
         if (this.$refs.watchVideoPlaylist.videoIndexInPlaylistItems === 0) {
           // don't do anything
@@ -612,12 +677,12 @@ export default defineComponent({
         // extract localised title first and fall back to the not localised one
         this.videoTitle = result.primary_info?.title.text?.trim() ?? result.basic_info.title?.trim()
         this.videoViewCount = result.basic_info.view_count ?? (result.primary_info.view_count ? extractNumberFromString(result.primary_info.view_count.text) : null)
-        this.license = result.secondary_info.metadata.rows.find(element => element.title?.text === 'License')?.contents[0]?.text
+        this.license = result.secondary_info?.metadata?.rows?.find(element => element.title?.text === 'License')?.contents[0]?.text
 
-        this.channelId = result.basic_info.channel_id ?? result.secondary_info.owner?.author.id
-        this.channelName = result.basic_info.author ?? result.secondary_info.owner?.author.name
+        this.channelId = result.basic_info.channel_id ?? result.secondary_info?.owner?.author.id
+        this.channelName = result.basic_info.author ?? result.secondary_info?.owner?.author.name
 
-        if (result.secondary_info.owner?.author) {
+        if (result.secondary_info?.owner?.author) {
           this.channelThumbnail = result.secondary_info.owner.author.best_thumbnail?.url ?? ''
         } else {
           this.channelThumbnail = ''
@@ -639,7 +704,7 @@ export default defineComponent({
           this.videoPublished = Date.parse(result.primary_info.published)
         }
 
-        if (result.secondary_info?.description.runs) {
+        if (result.secondary_info?.description?.runs) {
           try {
             this.videoDescription = parseLocalTextRuns(result.secondary_info.description.runs)
           } catch (error) {
@@ -681,7 +746,8 @@ export default defineComponent({
         this.isPostLiveDvr = !!result.basic_info.is_post_live_dvr
         this.isUnlisted = !!result.basic_info.is_unlisted
 
-        const subCount = !result.secondary_info.owner.subscriber_count.isEmpty() ? parseLocalSubscriberCount(result.secondary_info.owner.subscriber_count.text) : NaN
+        const subscriberCount = result.secondary_info?.owner?.subscriber_count
+        const subCount = (subscriberCount != null && !subscriberCount.isEmpty()) ? parseLocalSubscriberCount(subscriberCount.text) : NaN
 
         if (!isNaN(subCount)) {
           this.channelSubscriptionCountText = subCount >= 10000 ? formatNumber(subCount, { notation: 'compact' }) : formatSubscriberCount(subCount)
@@ -726,7 +792,7 @@ export default defineComponent({
               }
               chaptersKind = 'keyMoments'
             } else {
-              chapters = this.extractChaptersFromDescription(result.basic_info.short_description ?? result.secondary_info.description.text)
+              chapters = this.extractChaptersFromDescription(result.basic_info.short_description ?? result.secondary_info?.description?.text)
             }
           }
 
@@ -1006,6 +1072,7 @@ export default defineComponent({
           this.handleActiveFormatUnavailable()
         }
 
+        this.checkAudioRequest()
         this.isLoading = false
         this.updateTitle()
       } catch (err) {
@@ -1197,6 +1264,7 @@ export default defineComponent({
             this.manifestMimeType = MANIFEST_TYPE_DASH
           }
 
+          this.checkAudioRequest()
           this.updateTitle()
 
           this.isLoading = false
@@ -1479,6 +1547,7 @@ export default defineComponent({
     },
 
     handleFormatChange: function (format) {
+      if (this.ddAudioOnly) { return }
       switch (format) {
         case 'dash':
           this.enableDashFormat()
@@ -1628,6 +1697,8 @@ export default defineComponent({
     },
 
     handleRouteChange: function () {
+      this.clearAudioRetry()
+      this.audioRestartPending = false
       this.abortAutoplayCountdown(true)
       this.handleWatchProgressAutoSave()
     },
@@ -1684,7 +1755,18 @@ export default defineComponent({
       this.handleActiveFormatUnavailable()
     },
 
+    checkAudioRequest() {
+      if (!this.ddAudioOnly) { return }
+      const combined = this.manifestMimeType === MANIFEST_TYPE_HLS && !this.manifestSrc?.includes('/demuxed/1')
+      if (!this.manifestSrc || this.activeFormat !== 'audio' || combined) {
+        this.errorMessage = this.t('Change Format.Audio formats are not available for this video')
+      }
+    },
     handleActiveFormatUnavailable: function() {
+      if (this.ddAudioOnly) {
+        this.errorMessage = this.t('Change Format.Audio formats are not available for this video')
+        return
+      }
       if (this.isLive || this.isPostLiveDvr) {
         // live streams don't have legacy formats, so only switch between dash and audio
 

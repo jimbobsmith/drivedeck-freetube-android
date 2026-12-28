@@ -171,6 +171,7 @@ const config = {
       'process.env.IS_RELEASE': !isDevMode,
       'process.env.SUPPORTS_LOCAL_API': true,
       __VUE_OPTIONS_API__: 'true',
+      'process.env.FT_LINK_DIAGNOSTICS': process.env.FT_LINK_DIAGNOSTICS === '1',
       __VUE_PROD_DEVTOOLS__: 'false',
       __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: 'false',
       __VUE_I18N_LEGACY_API__: 'false',

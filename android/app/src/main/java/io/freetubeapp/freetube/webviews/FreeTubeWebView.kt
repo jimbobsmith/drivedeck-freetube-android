@@ -32,6 +32,22 @@ class FreeTubeWebView (
   }
   val jsInterface = FreeTubeJavaScriptInterface(context, this)
 
+  // Both methods run on the UI thread. An intent during startup supersedes
+  // the cold link, then each explicit warm link is dispatched exactly once.
+  private var linksReady = false
+  private var pendingLink: (() -> Unit)? = null
+
+  fun queueLink(deliver: () -> Unit) {
+    if (linksReady) deliver() else pendingLink = deliver
+  }
+
+  fun enableLinks() {
+    linksReady = true
+    val deliver = pendingLink
+    pendingLink = null
+    deliver?.invoke()
+  }
+
   val onConsoleMessage: (JSONObject) -> Unit = { messageData: JSONObject ->
     context.state.consoleMessages.add(messageData)
     dispatchEvent("console-message", "data", messageData)

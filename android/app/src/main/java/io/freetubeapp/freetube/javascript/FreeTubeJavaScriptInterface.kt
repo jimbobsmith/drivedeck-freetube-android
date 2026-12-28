@@ -23,7 +23,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import org.json.JSONObject
 import java.io.File
-import java.nio.charset.Charset
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 
@@ -42,9 +41,18 @@ class FreeTubeJavaScriptInterface(
     },
     { position ->
       webView.dispatchEvent("media-seek", "position", position)
+    },
+    { request ->
+      webView.dispatchEvent("dd-audio-retry", "requestId", request)
     }
   )
   val jsCommunicator: AsyncJSCommunicator = AsyncJSCommunicator(webView)
+  private val storage = StorageQueue(context.applicationContext.mainExecutor) { id, result ->
+    result.fold(
+      onSuccess = { jsCommunicator.resolve(id, it) },
+      onFailure = { jsCommunicator.reject(id, "Storage failed (${it.javaClass.simpleName})") }
+    )
+  }
 
   // region Media Notifications
   /**
@@ -55,22 +63,42 @@ class FreeTubeJavaScriptInterface(
    * @param thumbnail a URL to the thumbnail for the video
    */
   @JavascriptInterface
-  fun createMediaSession(title: String, artist: String, duration: Long = 0, thumbnail: String? = null) {
+  fun createMediaSession(
+    title: String,
+    artist: String,
+    duration: Long,
+    thumbnail: String?,
+    videoId: String,
+    startPositionMs: Long
+  ) {
+    val position = if (startPositionMs in 1L until duration) startPositionMs else 0L
+    mediaSession.clearRetryForPlayback()
     mediaSession
-      .setMetadata(title, artist, duration, thumbnail)
-      .setState(STATE_PAUSED, 0)
+      .setMetadata(title, artist, duration, thumbnail, videoId)
+      .setState(STATE_PAUSED, position)
       .push()
+  }
+
+  /** Only a stalled, current DD Watch item offers an explicit Play action. */
+  @JavascriptInterface
+  fun offerAudioRetry(videoId: String, positionMs: Long, title: String, artist: String, duration: Long): Long =
+    mediaSession.offerRetry(videoId, positionMs, title, artist, duration)
+
+  @JavascriptInterface
+  fun clearAudioRetry(requestId: Long) {
+    mediaSession.clearRetry(requestId)
   }
 
   /**
    * updates the playback state of a media notification
    */
   @JavascriptInterface
-  fun updateMediaSessionState(state: String?, position: String? = null) {
+  fun updateMediaSessionState(state: String?, position: String?, rate: String?) {
     mediaSession
       .setState(
-        state?.toInt(),
-        position?.toLong()
+        state?.toIntOrNull(),
+        position?.toLongOrNull(),
+        rate?.toFloatOrNull() ?: 0f
       )
   }
 
@@ -86,6 +114,11 @@ class FreeTubeJavaScriptInterface(
         duration,
         art
       )
+  }
+
+  fun release() {
+    storage.detach()
+    mediaSession.release()
   }
 
   @JavascriptInterface
@@ -153,68 +186,42 @@ class FreeTubeJavaScriptInterface(
    */
   @JavascriptInterface
   fun readFile(uri: String): String {
-    return Promise(coroutineScope) { resolve, reject ->
-      val file = context.resolveAmbiguousUri(uri)
-      if (file != null) {
-        try {
-          resolve(context.contentResolver
-            .readBytes(file.uri)
-            ?.toString(Charset.forName("utf-8")))
-        } catch (ex: Throwable) {
-          reject(ex.stackTraceToString())
-        }
-      } else {
-        reject("File not found from given uri")
-      }
-    }.addJsCommunicator(jsCommunicator)
+    val app = context.applicationContext
+    return storage.submit {
+      val file = requireNotNull(app.resolveAmbiguousUri(uri))
+      // A fresh install has neither a directory preference nor database files.
+      if (uri.startsWith(DATA_DIRECTORY) && !file.exists()) ""
+      else app.contentResolver.readBytes(file.uri).toString(Charsets.UTF_8)
+    }
   }
 
   /**
    * writes a file to storage
    */
-  @OptIn(ExperimentalEncodingApi::class)
   @JavascriptInterface
   fun writeFile(uri: String, content: String): String {
-    return Promise(coroutineScope) { resolve, reject ->
-      val file = context.resolveAmbiguousUri(uri)
-      if (file != null) {
-        val bytes = if (content.startsWith("data:")) {
-          Base64.decode(content.split("base64,")[1])
-        } else {
-          content.toByteArray()
-        }
-        context.contentResolver.writeBytes(
-          file.uri,
-          bytes
-        )
-        resolve("")
-      } else {
-        reject("File not found from given uri")
-      }
-    }.addJsCommunicator(jsCommunicator)
+    return enqueueWrite(uri, content, WriteMode.Truncate)
+  }
+
+  @JavascriptInterface
+  fun appendFile(uri: String, content: String): String {
+    return enqueueWrite(uri, content, WriteMode.Append)
   }
 
   @OptIn(ExperimentalEncodingApi::class)
-  @JavascriptInterface
-  fun appendFile(uri: String, content: String): String {
-    return Promise(coroutineScope) { resolve, reject ->
-      val file = context.resolveAmbiguousUri(uri)
-      if (file != null) {
-        val bytes = if (content.startsWith("data:")) {
-          Base64.decode(content.split("base64,")[1])
-        } else {
-          content.toByteArray()
-        }
-        context.contentResolver.writeBytes(
-          file.uri,
-          bytes,
-          WriteMode.Append
-        )
-        resolve("")
+  private fun enqueueWrite(uri: String, content: String, mode: WriteMode): String {
+    val app = context.applicationContext
+    return storage.submit {
+      val file = requireNotNull(app.resolveAmbiguousUri(uri))
+      val bytes = if (content.startsWith("data:")) {
+        require(content.contains("base64,"))
+        Base64.decode(content.substringAfter("base64,"))
       } else {
-        reject("File not found from given uri")
+        content.toByteArray()
       }
-    }.addJsCommunicator(jsCommunicator)
+      app.contentResolver.writeBytes(file.uri, bytes, mode)
+      ""
+    }
   }
   // endregion
 
@@ -332,6 +339,11 @@ class FreeTubeJavaScriptInterface(
   @JavascriptInterface
   fun restart() {
     context.restart()
+  }
+
+  @JavascriptInterface
+  fun playbackLinksReady() {
+    webView.post { webView.enableLinks() }
   }
 
   /**

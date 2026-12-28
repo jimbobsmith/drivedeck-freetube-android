@@ -467,7 +467,7 @@ async function getHTMLPage(url, kind) {
 async function getWatchHTMLWatchPage(videoId, fetchFunc) {
   let htmlPage, ytConfig, initialAttestationData
 
-  let playerResponse, nextResponse
+  let nextResponse
   /** @type {string | undefined} */
   let playerId
 
@@ -477,19 +477,8 @@ async function getWatchHTMLWatchPage(videoId, fetchFunc) {
     try {
       ({ htmlPage, ytConfig, initialAttestationData, playerId } = await getHTMLPage(`https://www.youtube.com/watch?v=${videoId}&bpctr=9999999999&has_verified=1`, 'watch'))
 
-      const playerResponseStr = htmlPage.match(/ytInitialPlayerResponse\s*=\s*(\{.+?\});/)?.[1]
-
-      // not fatal if it is missing as we can retrieve it from Innertube ourselves
-      if (playerResponseStr) {
-        try {
-          playerResponse = JSON.parse(playerResponseStr)
-        } catch (e) {
-          console.warn('/player response extracted from the HTML page is invalid JSON', e)
-        }
-      } else {
-        console.warn('Could not find /player response in the HTML page')
-      }
-
+      // The embedded player response can contain media URLs that return 403.
+      // Keep the watch metadata and request the stream for this session below.
       const nextResponseStr = htmlPage.match(/(?:window\s*\[\s*["']ytInitialData["']\s*\]|ytInitialData)\s*=\s*(\{.+?\});/)?.[1]
 
       // not fatal if it is missing as we can retrieve it from Innertube ourselves
@@ -520,7 +509,6 @@ async function getWatchHTMLWatchPage(videoId, fetchFunc) {
     initialAttestationData,
     session,
     playerId,
-    playerResponse,
     nextResponse
   }
 }
@@ -690,7 +678,7 @@ export async function getLocalVideoInfo(id) {
   let nextResponse
   const context = htmlExtracts.session.context
 
-  if (!htmlExtracts.playerResponse && !htmlExtracts.nextResponse) {
+  if (!htmlExtracts.nextResponse) {
     const combinedResponse = await htmlExtracts.session.actions.execute('/get_watch', {
       playerRequest: createPlayerRequestBody(id, player.signature_timestamp, contentPoToken),
       watchNextRequest: createWatchNextRequestBody(id)
@@ -708,21 +696,9 @@ export async function getLocalVideoInfo(id) {
       }).watchNextResponse
     }
   } else {
-    if (htmlExtracts.playerResponse) {
-      totalAdTimeMilliseconds = extractTotalAdTimeMilliseconds(htmlExtracts.playerResponse)
-
-      playerResponse = { data: htmlExtracts.playerResponse }
-    } else {
-      const requestBody = createPlayerRequestBody(id, player.signature_timestamp, contentPoToken)
-      playerResponse = await htmlExtracts.session.actions.execute('/player', requestBody)
-    }
-
-    if (htmlExtracts.nextResponse) {
-      nextResponse = { data: htmlExtracts.nextResponse }
-    } else {
-      const requestBody = createWatchNextRequestBody(id)
-      nextResponse = await htmlExtracts.session.actions.execute('/next', requestBody)
-    }
+    const requestBody = createPlayerRequestBody(id, player.signature_timestamp, contentPoToken)
+    playerResponse = await htmlExtracts.session.actions.execute('/player', requestBody)
+    nextResponse = { data: htmlExtracts.nextResponse }
   }
 
   if (

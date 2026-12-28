@@ -1,6 +1,6 @@
 import android from 'android'
 import { awaitAsyncResult } from './jsinterface'
-import { blobToBase64, reverseObject } from './utils'
+import { blobToBase64 } from './utils'
 
 export const DATA_DIRECTORY = 'data://'
 
@@ -16,40 +16,27 @@ const EXPECTED_FILES_MAP = Object.fromEntries(EXPECTED_FILES.map((file) => { ret
  * @returns {Promise<string>} file contents or '' if no file was found
  */
 export async function readFile(uri) {
-  try {
-    return await awaitAsyncResult(android.readFile(uri))
-  } catch (exception) {
-    console.warn(exception)
-    return ''
-  }
+  // The bridge returns '' for missing app data on first run. Propagate
+  // read failures so a database cannot be compacted from an empty result.
+  return await awaitAsyncResult(android.readFile(uri))
 }
 
 /**
  * @param {string} uri
  * @param {string|Blob} content
  * @param {bool?} append whether or not to append to the file (default: false)
- * @returns {Promise<boolean>} was able to successfully write?
+ * @returns {Promise<boolean>} true on success, rejects on storage failure
  */
 export async function writeFile(uri, content, append = false) {
   if (content instanceof Blob) {
     content = await blobToBase64(content)
   }
-  try {
-    if (append) {
-      await awaitAsyncResult(android.appendFile(uri, content))
-    } else {
-      await awaitAsyncResult(android.writeFile(uri, content))
-    }
-    return true
-  } catch (exception) {
-    console.error(exception)
-    console.warn(`Removing ${key} from known files since it errored!`)
-    const directory = await getCurrentDataDirectory()
-    const key = reverseObject(directory.files)[uri]
-    delete directory.files[key]
-    await updateFilesInCurrentDataDirectory(directory.files)
-    return false
+  if (append) {
+    await awaitAsyncResult(android.appendFile(uri, content))
+  } else {
+    await awaitAsyncResult(android.writeFile(uri, content))
   }
+  return true
 }
 
 /**
@@ -87,7 +74,9 @@ function restoreHandleFromDirectoryUri(uri) {
     return {
       uri,
       async createFile(fileName) {
-        return await writeFile(`${DATA_DIRECTORY}${fileName}`, '', false)
+        const fileUri = `${DATA_DIRECTORY}${fileName}`
+        await writeFile(fileUri, '')
+        return fileUri
       },
       listFiles() {
         return JSON.parse(android.listFilesInDataDir())
@@ -155,7 +144,7 @@ export async function getCurrentDataDirectory() {
   if (fileContent !== '') {
     try {
       const data = JSON.parse(fileContent)
-      const handle = restoreHandleFromDirectoryUri(data.directory)
+      const handle = restoreHandleFromDirectoryUri(data.directory ?? data.uri)
       currentDataDirectory = {
         ...handle,
         files: entriesToFiles(data.files)
@@ -168,11 +157,13 @@ export async function getCurrentDataDirectory() {
     }
   }
 
-  return {
+  // Avoid another storage round-trip on every History progress update.
+  currentDataDirectory = {
     ...restoreHandleFromDirectoryUri(DATA_DIRECTORY),
     directory: DATA_DIRECTORY,
-    files: EXPECTED_FILES_MAP
+    files: { ...EXPECTED_FILES_MAP }
   }
+  return currentDataDirectory
 }
 
 /**
@@ -180,11 +171,11 @@ export async function getCurrentDataDirectory() {
  * @param {Record<string, string>} files
  */
 export async function updateFilesInCurrentDataDirectory(files) {
-  currentDataDirectory.files = files
   await writeFile(DATA_LOCATION, JSON.stringify({
-    uri: currentDataDirectory.uri,
-    files: filesToEntries(currentDataDirectory.files)
+    directory: currentDataDirectory.uri,
+    files: filesToEntries(files)
   }, null, 2))
+  currentDataDirectory.files = files
 }
 
 /**
@@ -223,43 +214,38 @@ async function initializeDataDirectory(handle) {
 }
 
 export async function selectDataDirectory(copyFiles = false, reset = false) {
-  try {
-    const newDirectory = reset ? restoreHandleFromDirectoryUri(DATA_DIRECTORY) : await requestDirectoryAccessDialog()
+  const newDirectory = reset ? restoreHandleFromDirectoryUri(DATA_DIRECTORY) : await requestDirectoryAccessDialog()
 
-    if (newDirectory.canceled) {
-      return
-    }
+  if (newDirectory.canceled) {
+    return
+  }
 
-    const newFiles = await initializeDataDirectory(newDirectory)
-    const currentDirectory = await getCurrentDataDirectory()
-    const hasOldLocation = currentDirectory.uri !== DATA_DIRECTORY
+  const newFiles = await initializeDataDirectory(newDirectory)
+  const currentDirectory = await getCurrentDataDirectory()
 
-    if (copyFiles) {
-      for (const fileName in currentDirectory.files) {
-        if (EXPECTED_FILES.indexOf(fileName) !== -1) {
-          const data = await readFile(currentDirectory.files[fileName])
-          await writeFile(newFiles[fileName], data)
-        }
+  if (copyFiles) {
+    for (const fileName in currentDirectory.files) {
+      if (EXPECTED_FILES.indexOf(fileName) !== -1) {
+        const data = await readFile(currentDirectory.files[fileName])
+        await writeFile(newFiles[fileName], data)
       }
     }
-
-    if (hasOldLocation) {
-      android.revokePermissionForTree(currentDirectory.uri)
-    }
-
-    currentDataDirectory = null
-    await writeFile(DATA_LOCATION, JSON.stringify({
-      directory: newDirectory.uri,
-      files: filesToEntries(newFiles)
-    }))
-
-    if (!copyFiles) {
-      android.restart()
-    }
-    return android.getDirectory(newDirectory.uri)
-  } catch (exception) {
-    throw exception
   }
+
+  // Keep the existing directory usable until the new preference is durable.
+  await writeFile(DATA_LOCATION, JSON.stringify({
+    directory: newDirectory.uri,
+    files: filesToEntries(newFiles)
+  }))
+  currentDataDirectory = null
+  if (currentDirectory.uri !== DATA_DIRECTORY && currentDirectory.uri !== newDirectory.uri) {
+    android.revokePermissionForTree(currentDirectory.uri)
+  }
+
+  if (!copyFiles) {
+    android.restart()
+  }
+  return android.getDirectory(newDirectory.uri)
 }
 
 export async function getFullUri(partialUri) {
@@ -269,11 +255,10 @@ export async function getFullUri(partialUri) {
   }
 
   const files = directoryData.listFiles()
-  const possibleMatches = files.filter(file => partialUri == file.fileName)
+  const possibleMatches = files.filter(file => partialUri === file.fileName)
 
   if (possibleMatches.length > 0) {
-    directoryData.files[partialUri] = possibleMatches[0].uri
-    await updateFilesInCurrentDataDirectory(directoryData.files)
+    await updateFilesInCurrentDataDirectory({ ...directoryData.files, [partialUri]: possibleMatches[0].uri })
     return possibleMatches[0].uri
   } else {
     return null

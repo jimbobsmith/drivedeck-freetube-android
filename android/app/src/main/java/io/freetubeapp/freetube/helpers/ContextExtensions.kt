@@ -37,7 +37,7 @@ fun Context.createNotificationChannel(channelId: String): NotificationChannel {
 fun Context.createMediaSession(channelId: String, dispatchEvent: (String) -> Unit, updatePos: (Long) -> Unit): MediaSession {
   // add the callbacks && listeners
   val session = MediaSession(this, channelId)
-  session.isActive = true
+  session.isActive = false
 
   session.setCallback(object : MediaSession.Callback() {
     override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {

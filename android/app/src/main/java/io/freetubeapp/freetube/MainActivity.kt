@@ -9,7 +9,6 @@ import io.freetubeapp.freetube.databinding.ActivityMainBinding
 import io.freetubeapp.freetube.helpers.dispatchEvent
 import io.freetubeapp.freetube.helpers.isDarkMode
 import io.freetubeapp.freetube.helpers.toYtUrl
-import io.freetubeapp.freetube.helpers.urlEncode
 import io.freetubeapp.freetube.webviews.FreeTubeWebView
 
 class MainActivity: FreeTubeActivity() {
@@ -19,16 +18,22 @@ class MainActivity: FreeTubeActivity() {
     }
   private lateinit var webView: FreeTubeWebView
 
+  // Only the explicit app-to-app handoff selects audio. Ordinary links keep user settings.
+  private fun Intent?.requestedAudioId(): String? {
+    if (this?.action != Intent.ACTION_VIEW ||
+      !getBooleanExtra("com.drivedeck.freetube.extra.AUDIO_ONLY", false)) return null
+    val watch = Regex("https://www[.]youtube[.]com/watch[?]v=([A-Za-z0-9_-]{11})")
+    return watch.matchEntire(dataString ?: return null)?.groupValues?.get(1)
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     webView = FreeTubeWebView(this)
 
-    val url = intent?.toYtUrl()
-    val postfix = if (url != null) {
-      "?intent=${url.urlEncode()}"
-    } else {
-      ""
-    }
+    // Until Vue and History are ready the WebView retains just the latest
+    // explicit link. Never replay the activity intent on a normal resume.
+    val hasLink = queueLink(intent)
+    val postfix = if (hasLink) "?launch=1" else ""
     webView.loadUrl("file:///android_asset/index.html$postfix")
 
     ActivityMainBinding.inflate(layoutInflater).apply {
@@ -68,10 +73,20 @@ class MainActivity: FreeTubeActivity() {
    */
   override fun onNewIntent(intent: Intent?) {
     super.onNewIntent(intent)
-    val url = intent?.toYtUrl()
-    if (url != null) {
-      webView.dispatchEvent("youtube-link", "link", url)
+    if (queueLink(intent)) setIntent(intent)
+  }
+
+  private fun queueLink(intent: Intent?): Boolean {
+    val link = intent?.toYtUrl() ?: return false
+    val audioId = intent.requestedAudioId()
+    webView.queueLink {
+      if (audioId != null) {
+        webView.dispatchEvent("dd-audio", "videoId", audioId)
+      } else {
+        webView.dispatchEvent("youtube-link", "link", link)
+      }
     }
+    return true
   }
 
   override fun onPause() {
@@ -103,8 +118,8 @@ class MainActivity: FreeTubeActivity() {
   override fun onDestroy() {
     // stop the keep alive service
     stopService(keepGoingService)
-    // cancel media notification (if there is one)
-    webView.jsInterface.cancelMediaNotification()
+    // Stop callbacks to this WebView, leaving queued file writes to finish.
+    webView.jsInterface.release()
     // clean up the web view
     webView.destroy()
     // call `super`
