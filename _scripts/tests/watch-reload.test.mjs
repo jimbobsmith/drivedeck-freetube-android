@@ -16,7 +16,7 @@ async function loadWatch () {
     'export let parseLocalTextRuns, parseLocalWatchNextVideo, convertInvidiousToLocalFormat',
     'export let generateInvidiousDashManifestLocally, getProxyUrl, invidiousGetVideoInformation',
     'export let mapInvidiousLegacyFormat, youtubeImageUrlToInvidious, sortCaptions, MANIFEST_TYPE_SABR, useI18n',
-    'export let createMediaSession, getLocalVideoInfo'
+    'export let createMediaSession, getLocalVideoInfo, streamAvailability'
   ].join('\n')
   const hooks = registerHooks({
     resolve (specifier, context, next) {

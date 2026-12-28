@@ -111,6 +111,8 @@ in memory. They contain numeric timing, HTTP and protection status, track,
 sequence and matching header counts, completion and policy flags. They
 include the current retry count and effective provider ceiling. When a
 policy arrives, they also include its backoff, minimum and target read-ahead
-for the requested track and maximum interval between requests in ms. Two flags
-report direct audio and video URL availability. No link, response content or
+for the requested track and maximum interval between requests in ms. The format summary reports direct adaptive audio and video availability,
+native DASH and HLS manifest presence, and whether a declared audio-only
+or combined progressive source has a URL and a type the WebView supports.
+These booleans do not imply a successful fetch or trigger a format switch. No link, response content or
 identity is recorded. Keep this build isolated and out of distribution.

@@ -42,6 +42,7 @@ import {
   youtubeImageUrlToInvidious
 } from '../../helpers/api/invidious'
 import { sortCaptions } from '../../helpers/player/utils'
+import { streamAvailability } from '../../helpers/player/streamAvailability'
 import { MANIFEST_TYPE_SABR } from '../../helpers/player/SabrManifestParser'
 import { useI18n } from 'vue-i18n'
 
@@ -575,6 +576,10 @@ export default defineComponent({
       try {
         const videoInfo = await getLocalVideoInfo(this.videoId)
         const { info: result, poToken, clientInfo, adEndTimeUnixMs, contentDisclosures } = videoInfo
+        if (process.env.IS_ANDROID && process.env.FT_SABR_DIAGNOSTICS) {
+          const media = document.createElement('video')
+          window.ftDashAvailable = streamAvailability(result.streaming_data, mime => !!mime && !!media.canPlayType(mime))
+        }
         this.contentDisclosures = contentDisclosures || null
 
         const playabilityStatus = result.playability_status
@@ -967,13 +972,6 @@ export default defineComponent({
               videoInfo.info.streaming_data?.server_abr_streaming_url &&
               videoInfo.info.player_config.media_common_config.media_ustreamer_request_config
             ) {
-              if (process.env.IS_ANDROID && process.env.FT_SABR_DIAGNOSTICS) {
-                const formats = result.streaming_data.adaptive_formats
-                window.ftDashAvailable = {
-                  audio: formats.some(format => format.has_audio && !!format.url),
-                  video: formats.some(format => format.has_video && !!format.url)
-                }
-              }
               const storyboards = storyboard
                 ? [{
                     templateUrl: storyboard.template_url,
