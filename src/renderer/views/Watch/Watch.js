@@ -174,6 +174,7 @@ export default defineComponent({
 
       onMountedRun: false,
       audioRestartPending: false,
+      audioRetry: null,
 
       // error handling/messages
       /** @type {string|null} */
@@ -365,7 +366,10 @@ export default defineComponent({
     this.currentPlaybackRate = this.$store.getters.getDefaultPlayback
   },
   mounted: function () {
-    if (process.env.IS_ANDROID) window.addEventListener('dd-play-request', this.onAudioRequest)
+    if (process.env.IS_ANDROID) {
+      window.addEventListener('dd-play-request', this.onAudioRequest)
+      window.addEventListener('dd-audio-retry', this.onAudioRetry)
+    }
     window.addEventListener('media-next', this.mediaNext)
     window.addEventListener('media-previous', this.mediaPrevious)
     window.addEventListener('media-seek', this.mediaSeek)
@@ -373,13 +377,46 @@ export default defineComponent({
   },
   beforeUnmount() {
     if (process.env.IS_ANDROID) {
+      this.clearAudioRetry()
       window.removeEventListener('dd-play-request', this.onAudioRequest)
+      window.removeEventListener('dd-audio-retry', this.onAudioRetry)
       window.removeEventListener('media-next', this.mediaNext)
       window.removeEventListener('media-previous', this.mediaPrevious)
       window.removeEventListener('media-seek', this.mediaSeek)
     }
   },
   methods: {
+    clearAudioRetry() {
+      const retry = this.audioRetry
+      this.audioRetry = null
+      if (retry?.requestId) window.Android.clearAudioRetry(retry.requestId)
+    },
+
+    async offerAudioRetry(position) {
+      if (!this.ddAudioOnly || !this.errorMessage || this.backendPreference !== 'local' ||
+        this.videoId !== this.$route.params.id || !/^[\w-]{11}$/.test(this.videoId)) return
+      const route = this.$route
+      const generation = this.loadGeneration
+      // Let Vue detach the failed player and its session before Watch owns
+      // the error. Never overwrite a new item or a healthy player.
+      await this.$nextTick()
+      if (route !== this.$route || generation !== this.loadGeneration || this.isLoading ||
+        !this.errorMessage || this.$refs.player || this.audioRetry) return
+      const ms = Math.round(position * 1000)
+      if (!Number.isSafeInteger(ms) || ms < 0) return
+      const duration = Math.round(this.videoLengthSeconds * 1000) || 0
+      const requestId = window.Android.offerAudioRetry(this.videoId, ms, this.videoTitle || 'FreeTube', this.channelName || '', duration)
+      if (requestId > 0) this.audioRetry = { requestId, videoId: this.videoId, position, generation }
+    },
+
+    onAudioRetry({ requestId }) {
+      const retry = this.audioRetry
+      if (!retry || requestId !== retry.requestId || retry.generation !== this.loadGeneration ||
+        !this.errorMessage || this.isLoading || this.$refs.player || !this.ddAudioOnly ||
+        retry.videoId !== this.videoId || retry.videoId !== this.$route.params.id) return
+      return this.onAudioRequest({ detail: retry.videoId })
+    },
+
     async onAudioRequest({ detail }) {
       if (!this.ddAudioOnly || detail !== this.videoId || detail !== this.$route.params.id) return
       if (this.isLoading || this.audioRestartPending || this.replayPending) return
@@ -392,11 +429,21 @@ export default defineComponent({
       }
 
       // Watch outlives the failed player and owns its saved position.
-      this.audioRestartPending = true
+      // A refusal or other non-recoverable error must not become a DD retry.
+      if (this.errorMessage && !this.audioRetry) return
+      const owner = Symbol('audio-restart')
+      this.audioRestartPending = owner
       try {
-        await this.onManualReloadRequested()
+        const retry = this.audioRetry
+        if (retry) {
+          this.clearAudioRetry()
+          this.sabrRecovery = null
+          await this.replayAt(retry.position)
+        } else {
+          await this.onManualReloadRequested()
+        }
       } finally {
-        this.audioRestartPending = false
+        if (this.audioRestartPending === owner) this.audioRestartPending = false
       }
     },
     async reloadView() {
@@ -1645,6 +1692,8 @@ export default defineComponent({
     },
 
     handleRouteChange: function () {
+      this.clearAudioRetry()
+      this.audioRestartPending = false
       this.abortAutoplayCountdown(true)
       this.handleWatchProgressAutoSave()
     },

@@ -41,6 +41,9 @@ class FreeTubeJavaScriptInterface(
     },
     { position ->
       webView.dispatchEvent("media-seek", "position", position)
+    },
+    { request ->
+      webView.dispatchEvent("dd-audio-retry", "requestId", request)
     }
   )
   val jsCommunicator: AsyncJSCommunicator = AsyncJSCommunicator(webView)
@@ -69,10 +72,21 @@ class FreeTubeJavaScriptInterface(
     startPositionMs: Long
   ) {
     val position = if (startPositionMs in 1L until duration) startPositionMs else 0L
+    mediaSession.clearRetryForPlayback()
     mediaSession
       .setMetadata(title, artist, duration, thumbnail, videoId)
       .setState(STATE_PAUSED, position)
       .push()
+  }
+
+  /** Only a stalled, current DD Watch item offers an explicit Play action. */
+  @JavascriptInterface
+  fun offerAudioRetry(videoId: String, positionMs: Long, title: String, artist: String, duration: Long): Long =
+    mediaSession.offerRetry(videoId, positionMs, title, artist, duration)
+
+  @JavascriptInterface
+  fun clearAudioRetry(requestId: Long) {
+    mediaSession.clearRetry(requestId)
   }
 
   /**

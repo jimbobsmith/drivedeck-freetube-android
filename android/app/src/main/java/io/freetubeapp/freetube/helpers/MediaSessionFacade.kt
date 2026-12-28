@@ -18,14 +18,17 @@ class MediaSessionFacade(
   private val channelId: String,
   dispatchMediaEvent: (String) -> Unit = {},
   dispatchPositionEvent: (Long) -> Unit = {},
+  private val dispatchRetry: (Long) -> Unit = {},
   private var state: Int = STATE_PAUSED,
   private val notificationId: Int = (2..1000).random(),
   private val notificationTag: String = "media_controls"
 ) {
+  private val retry = AudioRetry()
+
   init {
     context.createNotificationChannel(channelId)
     MediaControlsReceiver.notifyMediaSessionListeners = { action ->
-      dispatchMediaEvent("media-$action")
+      if (!retry.active) dispatchMediaEvent("media-$action")
     }
   }
 
@@ -33,15 +36,52 @@ class MediaSessionFacade(
   private val session = context.createMediaSession(
     channelId,
     { event ->
-      dispatchMediaEvent(event)
+      if (retry.active) {
+        retry.consume(event)?.let(dispatchRetry)
+      } else {
+        dispatchMediaEvent(event)
+      }
     },
     { position ->
-      setState(STATE_BUFFERING, position)
-      dispatchPositionEvent(position)
+      if (!retry.active) {
+        setState(STATE_BUFFERING, position)
+        dispatchPositionEvent(position)
+      }
     }
   )
   private var notification = context.createNotification(session, channelId, state)
   private var playbackPosition: Long? = null
+
+  // Publish the error on the existing session only. A normal notification
+  // would expose pause, skip and seek actions that cannot work here.
+  @Synchronized
+  fun offerRetry(id: String, position: Long, title: String, artist: String, duration: Long): Long {
+    if (!retry.valid(id, position, duration)) return 0L
+    cancel()
+    val request = retry.open()
+    setMetadata(title, artist, duration, null, id)
+    state = PlaybackState.STATE_ERROR
+    playbackPosition = position
+    session.setPlaybackState(
+      PlaybackState.Builder()
+        .setState(PlaybackState.STATE_ERROR, position, 0f)
+        .setActions(PlaybackState.ACTION_PLAY)
+        .setErrorMessage("Playback stopped. Press Play to retry.")
+        .build()
+    )
+    session.isActive = true
+    return request
+  }
+
+  @Synchronized
+  fun clearRetryForPlayback() {
+    if (retry.active) cancel()
+  }
+
+  @Synchronized
+  fun clearRetry(request: Long) {
+    if (retry.owns(request)) cancel()
+  }
 
   @SuppressLint("MissingPermission")
   fun push() {
@@ -56,6 +96,7 @@ class MediaSessionFacade(
    * @param givenPosition the position; should be a Long (as a string because the java bridge)
    */
   fun setState(givenState: Int?, givenPosition: Long? = null, rate: Float = 1f): MediaSessionFacade {
+    if (retry.active) return this
     val previous = state
     if (givenState != null) {
       state = if (givenState == PlaybackState.STATE_PLAYING && (!rate.isFinite() || rate <= 0f)) {
@@ -138,7 +179,9 @@ class MediaSessionFacade(
   /**
    * cancels the active media notification
    */
+  @Synchronized
   fun cancel() {
+    retry.close()
     session.isActive = false
     session.setMetadata(null)
     notificationManager.cancel(notificationTag, notificationId)
