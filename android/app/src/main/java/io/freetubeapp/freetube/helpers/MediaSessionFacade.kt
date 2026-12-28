@@ -58,7 +58,9 @@ class MediaSessionFacade(
   fun setState(givenState: Int?, givenPosition: Long? = null, rate: Float = 1f): MediaSessionFacade {
     val previous = state
     if (givenState != null) {
-      state = givenState
+      state = if (givenState == PlaybackState.STATE_PLAYING && (!rate.isFinite() || rate <= 0f)) {
+        STATE_BUFFERING
+      } else givenState
     }
 
     if (state != previous && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
@@ -69,9 +71,7 @@ class MediaSessionFacade(
 
     val statePosition: Long? = givenPosition ?: playbackPosition
     playbackPosition = statePosition
-    val speed = if (state == PlaybackState.STATE_PLAYING) {
-      rate.takeIf { it.isFinite() && it > 0f } ?: 1f
-    } else 0f
+    val speed = if (state == PlaybackState.STATE_PLAYING) rate else 0f
     session.setPlaybackState(
       PlaybackState.Builder()
         .setState(state, statePosition ?: 0, speed)

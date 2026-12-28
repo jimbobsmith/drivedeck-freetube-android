@@ -14,7 +14,8 @@ export function attachMediaSession(video, props, bridge) {
     if (type === 'waiting' || type === 'seeking' || type === 'play') { waiting = true }
     if (type === 'playing' || type === 'seeked' || type === 'pause') { waiting = false }
     const paused = video.paused || video.ended
-    const buffering = waiting || video.seeking || video.readyState < 3
+    const stalled = !Number.isFinite(video.playbackRate) || video.playbackRate <= 0
+    const buffering = stalled || waiting || video.seeking || video.readyState < 3
     const state = paused ? PAUSED : buffering ? BUFFERING : PLAYING
     const position = Math.max(0, Math.round(video.currentTime * 1000) || 0)
     bridge.updateMediaSessionState(String(state), String(position), String(state === PLAYING ? video.playbackRate : 0))

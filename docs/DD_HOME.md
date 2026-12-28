@@ -32,6 +32,14 @@ real playback speed from the mounted player. Seeking or buffering suspends
 clock advancement. Closing the player retires the session. An intent alone
 does not establish playback.
 
+A cold link waits until the app has loaded History and registered its
+listeners. The most recent explicit link replaces a pending startup link.
+Opening the same DD item plays a healthy paused player or requests one
+manual Watch reload after failure. A loading session coalesces requests.
+Simply returning to the activity leaves playback alone. Zero, negative and
+nonfinite speeds report buffering while unpaused. An isolated build with
+FT_LINK_DIAGNOSTICS=1 keeps a count of app handoffs in WebView memory only.
+
 ## Validation
 
 - Run node --test tests/home-feed.test.mjs tests/android-session.test.mjs.

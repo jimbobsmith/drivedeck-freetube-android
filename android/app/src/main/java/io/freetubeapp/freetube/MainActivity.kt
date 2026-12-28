@@ -9,7 +9,6 @@ import io.freetubeapp.freetube.databinding.ActivityMainBinding
 import io.freetubeapp.freetube.helpers.dispatchEvent
 import io.freetubeapp.freetube.helpers.isDarkMode
 import io.freetubeapp.freetube.helpers.toYtUrl
-import io.freetubeapp.freetube.helpers.urlEncode
 import io.freetubeapp.freetube.webviews.FreeTubeWebView
 
 class MainActivity: FreeTubeActivity() {
@@ -31,15 +30,10 @@ class MainActivity: FreeTubeActivity() {
     super.onCreate(savedInstanceState)
     webView = FreeTubeWebView(this)
 
-    val url = intent?.toYtUrl()
-    val audioId = intent.requestedAudioId()
-    val postfix = if (audioId != null) {
-      "?ddAudio=$audioId"
-    } else if (url != null) {
-      "?intent=${url.urlEncode()}"
-    } else {
-      ""
-    }
+    // Until Vue and History are ready the WebView retains just the latest
+    // explicit link. Never replay the activity intent on a normal resume.
+    val hasLink = queueLink(intent)
+    val postfix = if (hasLink) "?launch=1" else ""
     webView.loadUrl("file:///android_asset/index.html$postfix")
 
     ActivityMainBinding.inflate(layoutInflater).apply {
@@ -79,13 +73,20 @@ class MainActivity: FreeTubeActivity() {
    */
   override fun onNewIntent(intent: Intent?) {
     super.onNewIntent(intent)
-    val url = intent?.toYtUrl()
+    if (queueLink(intent)) setIntent(intent)
+  }
+
+  private fun queueLink(intent: Intent?): Boolean {
+    val link = intent?.toYtUrl() ?: return false
     val audioId = intent.requestedAudioId()
-    if (audioId != null) {
-      webView.dispatchEvent("dd-audio", "videoId", audioId)
-    } else if (url != null) {
-      webView.dispatchEvent("youtube-link", "link", url)
+    webView.queueLink {
+      if (audioId != null) {
+        webView.dispatchEvent("dd-audio", "videoId", audioId)
+      } else {
+        webView.dispatchEvent("youtube-link", "link", link)
+      }
     }
+    return true
   }
 
   override fun onPause() {

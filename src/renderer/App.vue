@@ -197,8 +197,8 @@ onMounted(async () => {
     }
   })
 
-  store.dispatch('grabAllProfiles', t('Profile.All Channels')).then(() => {
-    store.dispatch('grabHistory')
+  store.dispatch('grabAllProfiles', t('Profile.All Channels')).then(async () => {
+    const historyReady = store.dispatch('grabHistory')
     store.dispatch('grabAllPlaylists')
     store.dispatch('grabAllSubscriptions')
     store.dispatch('grabSearchHistoryEntries')
@@ -212,26 +212,24 @@ onMounted(async () => {
     }
 
     if (process.env.IS_ANDROID) {
+      await historyReady
       function openAudio(videoId) {
         if (!/^[\w-]{11}$/.test(videoId)) { return }
+        if (process.env.FT_LINK_DIAGNOSTICS) {
+          window.ftAudioRequests = (window.ftAudioRequests ?? 0) + 1
+        }
         const path = '/watch/' + videoId
         if (route.path === path && route.query.ddAudio === '1') {
-          window.dispatchEvent(new Event('media-play'))
+          window.dispatchEvent(new CustomEvent('dd-play-request', { detail: videoId }))
         } else {
           router.push({ path, query: { ddAudio: '1' } })
         }
       }
       window.addEventListener('dd-audio', ({ videoId }) => openAudio(videoId))
-      const initialAudio = new URLSearchParams(location.search).get('ddAudio')
-      if (initialAudio) { openAudio(initialAudio) }
       window.addEventListener('youtube-link', ({ link }) => {
         handleYoutubeLink(link)
       })
-      if (location.search.indexOf('?intent=') !== -1) {
-        const intent = location.search.split('?intent=')[1]
-        const uri = decodeURIComponent(intent)
-        handleYoutubeLink(uri)
-      }
+      android.playbackLinksReady()
       window.addEventListener('enabled-light-mode', updateTheme)
       window.addEventListener('enabled-dark-mode', updateTheme)
     }
@@ -243,7 +241,7 @@ onMounted(async () => {
     }, 500)
   })
 
-  if (route.path === '/' && !(process.env.IS_ANDROID && location.search.startsWith('?ddAudio='))) {
+  if (route.path === '/' && !(process.env.IS_ANDROID && location.search === '?launch=1')) {
     router.replace({ path: landingPage.value })
   }
 

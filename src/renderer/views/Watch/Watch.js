@@ -173,6 +173,7 @@ export default defineComponent({
       adEndTimeUnixMs: 0,
 
       onMountedRun: false,
+      audioRestartPending: false,
 
       // error handling/messages
       /** @type {string|null} */
@@ -364,6 +365,7 @@ export default defineComponent({
     this.currentPlaybackRate = this.$store.getters.getDefaultPlayback
   },
   mounted: function () {
+    if (process.env.IS_ANDROID) window.addEventListener('dd-play-request', this.onAudioRequest)
     window.addEventListener('media-next', this.mediaNext)
     window.addEventListener('media-previous', this.mediaPrevious)
     window.addEventListener('media-seek', this.mediaSeek)
@@ -371,12 +373,32 @@ export default defineComponent({
   },
   beforeUnmount() {
     if (process.env.IS_ANDROID) {
+      window.removeEventListener('dd-play-request', this.onAudioRequest)
       window.removeEventListener('media-next', this.mediaNext)
       window.removeEventListener('media-previous', this.mediaPrevious)
       window.removeEventListener('media-seek', this.mediaSeek)
     }
   },
   methods: {
+    async onAudioRequest({ detail }) {
+      if (!this.ddAudioOnly || detail !== this.videoId || detail !== this.$route.params.id) return
+      if (this.isLoading || this.audioRestartPending || this.replayPending) return
+
+      const player = this.$refs.player
+      if (!this.errorMessage && player) {
+        // A mounted player loading metadata already owns this request.
+        if (player.hasLoaded && player.isPaused()) window.dispatchEvent(new Event('media-play'))
+        return
+      }
+
+      // Watch outlives the failed player and owns its saved position.
+      this.audioRestartPending = true
+      try {
+        await this.onManualReloadRequested()
+      } finally {
+        this.audioRestartPending = false
+      }
+    },
     async reloadView() {
       await this.handleRouteChange()
 

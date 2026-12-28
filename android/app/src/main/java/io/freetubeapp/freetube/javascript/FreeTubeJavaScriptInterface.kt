@@ -71,7 +71,7 @@ class FreeTubeJavaScriptInterface(
       .setState(
         state?.toIntOrNull(),
         position?.toLongOrNull(),
-        rate?.toFloatOrNull() ?: 1f
+        rate?.toFloatOrNull() ?: 0f
       )
   }
 
@@ -337,6 +337,11 @@ class FreeTubeJavaScriptInterface(
   @JavascriptInterface
   fun restart() {
     context.restart()
+  }
+
+  @JavascriptInterface
+  fun playbackLinksReady() {
+    webView.post { webView.enableLinks() }
   }
 
   /**
