@@ -63,12 +63,6 @@ class MediaSessionFacade(
       } else givenState
     }
 
-    if (state != previous && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-      // recreate media notification
-      notification = context.createNotification(session, channelId, state)
-      push()
-    }
-
     val statePosition: Long? = givenPosition ?: playbackPosition
     playbackPosition = statePosition
     val speed = if (state == PlaybackState.STATE_PLAYING) rate else 0f
@@ -84,6 +78,12 @@ class MediaSessionFacade(
           PlaybackState.ACTION_SEEK_TO
         ).build()
     )
+    // Reactivating the session must expose the new item's clock first.
+    if (state != previous && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+      // recreate media notification
+      notification = context.createNotification(session, channelId, state)
+      push()
+    }
     return this
   }
 

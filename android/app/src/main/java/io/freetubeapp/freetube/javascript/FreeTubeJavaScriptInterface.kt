@@ -60,10 +60,18 @@ class FreeTubeJavaScriptInterface(
    * @param thumbnail a URL to the thumbnail for the video
    */
   @JavascriptInterface
-  fun createMediaSession(title: String, artist: String, duration: Long, thumbnail: String?, videoId: String) {
+  fun createMediaSession(
+    title: String,
+    artist: String,
+    duration: Long,
+    thumbnail: String?,
+    videoId: String,
+    startPositionMs: Long
+  ) {
+    val position = if (startPositionMs in 1L until duration) startPositionMs else 0L
     mediaSession
       .setMetadata(title, artist, duration, thumbnail, videoId)
-      .setState(STATE_PAUSED, 0)
+      .setState(STATE_PAUSED, position)
       .push()
   }
 

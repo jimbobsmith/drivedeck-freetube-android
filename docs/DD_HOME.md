@@ -30,7 +30,10 @@ to draw the muted picture in a paired session.
 Android publishes the public watch URL, artist, duration, state, position and
 real playback speed from the mounted player. Seeking or buffering suspends
 clock advancement. Closing the player retires the session. An intent alone
-does not establish playback.
+does not establish playback. Each new session starts paused at that item's
+validated Watch position in milliseconds. Initial zero readings during loading
+keep the requested position until the player supplies its clock, finishes a
+seek or begins playback. Seeking to the start still publishes zero.
 
 A cold link waits until the app has loaded History and registered its
 listeners. The most recent explicit link replaces a pending startup link.
