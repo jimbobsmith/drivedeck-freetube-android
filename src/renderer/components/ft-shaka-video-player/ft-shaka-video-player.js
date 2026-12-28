@@ -31,6 +31,7 @@ import {
   copyToClipboard,
 } from '../../helpers/utils'
 import { MANIFEST_TYPE_SABR } from '../../helpers/player/SabrManifestParser'
+import { reloadAfterBuffer } from '../../helpers/player/sabrReload'
 import { setupSabrScheme } from '../../helpers/player/SabrSchemePlugin'
 import { STATE_BUFFERING, STATE_PAUSED, STATE_PLAYING, updateMediaSessionState } from '../../helpers/android/media-session'
 import android from 'android'
@@ -1363,6 +1364,7 @@ export default defineComponent({
     let sabrStream
     /** @type {AbortController | undefined} */
     let sabrAbortController
+    const pendingReload = new AbortController()
 
     if (process.env.SUPPORTS_LOCAL_API && props.sabrData) {
       sabrStream = /** @__NOINLINE__ */ setupSabrScheme(props.sabrData, () => player, () => sabrManifest, playerWidth, playerHeight)
@@ -1381,8 +1383,9 @@ export default defineComponent({
         )
       }, 1000))
       sabrStream.onReloadOnce(() => {
+        if (sabrAbortController.signal.aborted) { return }
         sabrAbortController.abort()
-        emit('player-reload-requested')
+        reloadAfterBuffer(video.value, () => emit('player-reload-requested'), pendingReload.signal)
       })
     }
 
@@ -3330,6 +3333,7 @@ export default defineComponent({
     // #region tear down
 
     onBeforeUnmount(() => {
+      pendingReload.abort()
       hasLoaded.value = false
       document.body.classList.remove('playerFullWindow')
 
@@ -3395,6 +3399,8 @@ export default defineComponent({
      * @returns {Promise<{ startNextVideoInFullscreen: boolean, startNextVideoInFullwindow: boolean, startNextVideoInPip: boolean }>}
      */
     async function destroyPlayer() {
+      pendingReload.abort()
+      sabrAbortController?.abort()
       ignoreErrors = true
 
       let uiState = { startNextVideoInFullscreen: false, startNextVideoInFullwindow: false, startNextVideoInPip: false }
@@ -3421,7 +3427,6 @@ export default defineComponent({
 
       if (process.env.SUPPORTS_LOCAL_API && sabrStream) {
         sabrStream.cleanup()
-        sabrAbortController?.abort()
       }
 
       // shaka-player doesn't clear these itself, which prevents shaka.ui.Overlay from being garbage collected
