@@ -930,6 +930,7 @@ Video:
   Started streaming on: Started streaming on
   Reload Page: Reload Page
   Playback unavailable: YouTube could not provide this stream. Playback stopped.
+  Playback load timeout: The video took too long to load. Use Reload Page to try again.
   Playback interrupted: Playback stopped after two retries. Use Reload Page to try again.
   DeArrow:
     Show Original Details: Show Original Details

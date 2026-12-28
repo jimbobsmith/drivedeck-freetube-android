@@ -135,3 +135,10 @@ History write to finish and reopening the same item in a fresh process.
 Each Watch request captures its route and a generation. Older metadata,
 manifest results and failures cannot take over after a later launch, even
 when switching A to B and back to A. Concurrent route changes share teardown.
+
+Android Watch limits each local metadata and DASH manifest wait to 45 seconds.
+The deadline retires that load, ignores late completion and shows a timeout
+without automatically starting another request or switching services. Route
+changes invalidate old replay ownership. When the Android comparison supports
+it, a timeout or exhausted local retry budget can offer explicit audio recovery
+at the saved position. Provider denials, errors and provider limits do not.

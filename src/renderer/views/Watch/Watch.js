@@ -86,6 +86,7 @@ export default defineComponent({
     'ft-age-restricted': FtAgeRestricted
   },
   beforeRouteLeave: async function (to, from, next) {
+    this.cancelWatchLoad?.()
     this.loadGeneration++
     this.handleRouteChange()
     window.removeEventListener('beforeunload', this.handleWatchProgressAutoSave)
@@ -115,6 +116,7 @@ export default defineComponent({
       replayPending: false,
       sabrRecovery: null,
       loadGeneration: 0,
+      cancelWatchLoad: null,
       retiringPlayer: null,
       firstLoad: true,
       useTheatreMode: false,
@@ -353,6 +355,9 @@ export default defineComponent({
   },
   watch: {
     async $route() {
+      // A duplicate-timestamp replay can be awaiting the previous item's
+      // metadata. It cannot own the newly selected route.
+      this.replayPending = false
       await this.reloadView()
     },
     userPlaylistsReady() {
@@ -381,6 +386,7 @@ export default defineComponent({
     this.onMountedDependOnLocalStateLoading()
   },
   beforeUnmount() {
+    this.cancelWatchLoad?.()
     this.loadGeneration++
     if (process.env.IS_ANDROID) {
       window.removeEventListener('media-next', this.mediaNext)
@@ -576,9 +582,42 @@ export default defineComponent({
     // A video ID is insufficient here. A → B → A and retries of the
     // same route can each have older promises still in flight.
     beginVideoLoad() {
+      this.cancelWatchLoad?.()
       const generation = ++this.loadGeneration
       const route = this.$route
       return () => generation === this.loadGeneration && route === this.$route
+    },
+
+    // Keep the deadline outside the provider implementation. A superseded or
+    // late response must never update Watch, even on an A → B → A switch.
+    async loadWatchData(request, current) {
+      if (!process.env.IS_ANDROID) return request
+      const timeout = Symbol('watch-timeout')
+      let timer
+      let cancel
+      const deadline = new Promise(resolve => {
+        timer = setTimeout(() => resolve(timeout), 45000)
+        cancel = () => resolve(null)
+      })
+      this.cancelWatchLoad = cancel
+      try {
+        const value = await Promise.race([request, deadline])
+        if (value !== timeout || !current()) return value
+        this.loadGeneration++
+        const saved = this.sabrRecovery?.id === this.videoId ? this.sabrRecovery.position : null
+        const history = this.rememberHistory && this.watchedProgressSavingEnabled ? this.historyEntry?.watchProgress : null
+        const start = saved ?? this.oneTimeTimestamp ?? this.timestamp ?? history
+        const position = Number.isFinite(start) && start > 0 ? start : 0
+        // This is an expired load, not a provider response. No fallback,
+        // automatic replay, or additional SABR request is started here.
+        this.isLoading = false
+        this.errorMessage = this.t('Video.Playback load timeout')
+        this.offerAudioRetry?.(position)
+        return null
+      } finally {
+        clearTimeout(timer)
+        if (this.cancelWatchLoad === cancel) this.cancelWatchLoad = null
+      }
     },
 
     getVideoInformationLocal: async function () {
@@ -588,7 +627,7 @@ export default defineComponent({
       }
 
       try {
-        const videoInfo = await getLocalVideoInfo(this.videoId)
+        const videoInfo = await this.loadWatchData(getLocalVideoInfo(this.videoId), current)
         if (!current()) return
         const { info: result, poToken, clientInfo, adEndTimeUnixMs, contentDisclosures } = videoInfo
         if (process.env.IS_ANDROID && process.env.FT_SABR_DIAGNOSTICS) {
@@ -1008,7 +1047,7 @@ export default defineComponent({
               result.streaming_data.adaptive_formats[0]?.signature_cipher ||
               result.streaming_data.adaptive_formats[0]?.cipher
             ) {
-              const manifest = await this.createLocalDashManifest(result)
+              const manifest = await this.loadWatchData(this.createLocalDashManifest(result), current)
               if (!current()) return
               this.manifestSrc = manifest
               this.manifestMimeType = MANIFEST_TYPE_DASH
@@ -2111,7 +2150,8 @@ export default defineComponent({
 
     async replayAt(timestamp) {
       if (this.replayPending) { return }
-      this.replayPending = true
+      const owner = Symbol('replay')
+      this.replayPending = owner
       try {
         if (timestamp > 0) {
           // The route watcher reloads a changed timestamp. A cancelled navigation
@@ -2124,7 +2164,7 @@ export default defineComponent({
         }
         await this.reloadView()
       } finally {
-        this.replayPending = false
+        if (this.replayPending === owner) this.replayPending = false
       }
     },
 
@@ -2145,15 +2185,17 @@ export default defineComponent({
         // The SABR stream has already aborted. Retire it before offering
         // the existing Reload Page action, without expiring another video.
         const route = this.$route
-        this.replayPending = true
+        const owner = Symbol('retiring')
+        this.replayPending = owner
         try {
           this.handleWatchProgressAutoSaveWhenProgressEnabled()
           if (this.$refs.player) { await this.destroyPlayer() }
-          if (this.$route === route) {
+          if (this.$route === route && this.replayPending === owner) {
             this.errorMessage = terminal ? this.t('Video.Playback unavailable') : this.t('Video.Playback interrupted')
+            if (!terminal) this.offerAudioRetry?.(position)
           }
         } finally {
-          this.replayPending = false
+          if (this.replayPending === owner) this.replayPending = false
         }
         return
       }

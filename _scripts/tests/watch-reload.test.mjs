@@ -375,3 +375,94 @@ test('two latest-route changes retire the shared player only once', async () => 
   assert.equal(watch.startNextVideoInFullscreen, true)
   assert.equal(watch.retiringPlayer, null)
 })
+
+test('an Android load timeout retires the exact attempt without a fallback or a late write', async t => {
+  const watch = await setup()
+  const pending = Promise.withResolvers()
+  const old = process.env.IS_ANDROID
+  process.env.IS_ANDROID = '1'
+  globalThis.getTestVideo = () => pending.promise
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    watch.firstLoad = watch.backendFallback = true
+    watch.backendPreference = 'local'
+    watch.sabrRecovery = { id: 'one', position: 69.690777 }
+    const offers = []
+    watch.offerAudioRetry = pos => offers.push(pos)
+    watch.getVideoInformationInvidious = () => assert.fail('unexpected fallback')
+    const load = watch.getVideoInformationLocal()
+    t.mock.timers.tick(44999)
+    assert.equal(watch.isLoading, true)
+    t.mock.timers.tick(1)
+    await load
+    assert.equal(watch.errorMessage, 'Video.Playback load timeout')
+    assert.equal(watch.isLoading, false)
+    assert.deepEqual(offers, [69.690777])
+    assert.equal(watch.cancelWatchLoad, null)
+    watch.videoTitle = 'new attempt'
+    pending.resolve({})
+    await Promise.resolve()
+    assert.equal(watch.videoTitle, 'new attempt')
+    assert.equal(watch.reloads, 0)
+  } finally {
+    if (old === undefined) delete process.env.IS_ANDROID
+    else process.env.IS_ANDROID = old
+    delete globalThis.getTestVideo
+  }
+})
+
+test('switching clips cancels a pending Android deadline and ignores late rejection', async t => {
+  const watch = await setup()
+  const pending = Promise.withResolvers()
+  const old = process.env.IS_ANDROID
+  process.env.IS_ANDROID = '1'
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    globalThis.getTestVideo = () => pending.promise
+    const load = watch.getVideoInformationLocal()
+    watch.beginVideoLoad()
+    await load
+    pending.reject(new Error('retired'))
+    t.mock.timers.tick(46000)
+    assert.equal(watch.errorMessage, undefined)
+    assert.equal(watch.cancelWatchLoad, null)
+  } finally {
+    if (old === undefined) delete process.env.IS_ANDROID
+    else process.env.IS_ANDROID = old
+    delete globalThis.getTestVideo
+  }
+})
+
+test('a duplicate replay from A cannot block B or clear a newer pending replay', async () => {
+  const watch = await setup()
+  const prior = Promise.withResolvers()
+  const latest = Promise.withResolvers()
+  const calls = [prior.promise, Promise.resolve(), latest.promise]
+  watch.reloadView = () => calls.shift()
+  const a = watch.replayAt(0)
+  await watch.$router.push('/watch/two')
+  watch.videoId = 'two'
+  assert.equal(watch.replayPending, false)
+  const b = watch.replayAt(0)
+  const owner = watch.replayPending
+  assert.ok(owner)
+  prior.resolve()
+  await a
+  assert.equal(watch.replayPending, owner)
+  latest.resolve()
+  await b
+  assert.equal(watch.replayPending, false)
+})
+
+test('only an exhausted local retry budget offers Android recovery, never terminal refusal', async () => {
+  for (const terminal of [true, false]) {
+    const watch = await setup()
+    const offered = []
+    watch.offerAudioRetry = pos => offered.push(pos)
+    watch.getWatchedProgress = () => 59.837947
+    watch.sabrRecovery = { id: 'one', attempts: 2 }
+    await watch.onSabrReloadRequested(terminal)
+    assert.deepEqual(offered, terminal ? [] : [59.837947])
+    assert.equal(watch.reloads, 0)
+  }
+})
