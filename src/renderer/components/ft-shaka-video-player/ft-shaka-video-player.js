@@ -656,7 +656,9 @@ export default defineComponent({
         // YouTube uses these values and they seem to work well in FreeTube too,
         // so we might as well use them
         streaming: {
-          bufferingGoal: 180,
+          // Do not chase three minutes of SABR segments on Android while
+          // the first minute is still buffered and playable.
+          bufferingGoal: process.env.IS_ANDROID && props.manifestMimeType === MANIFEST_TYPE_SABR ? 20 : 180,
           rebufferingGoal: 0.02,
           bufferBehind: 300
         },

@@ -57,7 +57,7 @@ retry count and one of the following reasons.
 - `provider` indicates a decoded player reload response.
 - `backoff-count` indicates the third wait for the same segment.
 - `backoff-time` indicates the wait budget approaching its timeout.
-- `policy-limit` indicates the existing policy retry ceiling.
+- `policy-limit` indicates the per-segment policy retry ceiling.
 
 The last 16 events stay in page memory only. The trace does not include
 content identifiers, URLs, request bodies or credentials. Compare the
@@ -65,3 +65,20 @@ event with the last buffer end and both media clocks. Separate standalone
 and audio-only sessions and report any direct intent used in place of
 the DD tile. Check sustained progress from before 60 s and a History
 reopen. A seek beyond the boundary alone is insufficient.
+
+## Android SABR pacing
+
+The first paired diagnostic build hit 100 consecutive policy retries for
+one segment, without a requested delay, while the phone still had over
+50 s of media available. A separate cold start succeeded. A reload can
+therefore be a local response to repeated policy messages. The reason
+the requested segment was missing remains unknown.
+
+Limit Android SABR prefetch to a 20 s goal. After two prompt policy retries,
+wait 250 ms, 500 ms, 1 s and then at most 1.5 s between requests when
+there is no provider delay. Sixteen consecutive policy-only responses end
+the attempt. That is 16.75 s of pacing plus transport time. Explicit
+provider delays still apply, local waits never reset the timeout and
+teardown cancels a pending wait. Other formats retain the old buffer goal.
+Measure startup, saved seeks on either side of a minute, and prolonged
+playback separately. Never count buffered duration as playback.

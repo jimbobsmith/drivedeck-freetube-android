@@ -305,6 +305,31 @@ function requestReload(state, reason) {
 }
 
 /**
+ * Policy-only responses can arrive in a tight loop on Android. Allow two
+ * prompt retries, then pace this segment independently of the other track.
+ * @param {number} retries
+ */
+function policyRetryDelay(retries) {
+  return retries < 3 ? 0 : Math.min(1500, 250 * 2 ** (retries - 3))
+}
+
+/** @param {AbortSignal} signal @param {number} delay */
+function waitForRetry(signal, delay) {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) { reject(signal.reason); return }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', cancel)
+      resolve()
+    }, delay)
+    function cancel() {
+      clearTimeout(timer)
+      reject(signal.reason)
+    }
+    signal.addEventListener('abort', cancel, { once: true })
+  })
+}
+
+/**
  * @param {OperationInputs} operationInputs - readonly
  * @param {CurrentState} currentState - can be updated
  */
@@ -330,22 +355,13 @@ async function doRequest(
   }
 
   try {
+    const retries = currentState.cumulativeRetryDueToNextRequestPolicy
     const delay = currentState.sabrStreamState.nextRequestPolicy?.backoffTimeMs ?? 0
-    if (delay > 0) {
+    if (retries >= (process.env.IS_ANDROID ? 16 : 100)) {
+      requestReload(currentState, 'policy-limit')
+    } else if (delay > 0) {
       currentState.eventEmitter.emit('backoff-requested', { backoffMs: delay })
-      const signal = currentState.abortController.signal
-      await new Promise((resolve, reject) => {
-        if (signal.aborted) { reject(signal.reason); return }
-        const timer = setTimeout(() => {
-          signal.removeEventListener('abort', cancel)
-          resolve()
-        }, delay)
-        function cancel() {
-          clearTimeout(timer)
-          reject(signal.reason)
-        }
-        signal.addEventListener('abort', cancel, { once: true })
-      })
+      await waitForRetry(currentState.abortController.signal, delay)
       // The other track can replace nextRequestPolicy while this one sleeps.
       // Charge this request only for the delay it actually observed.
       currentState.timeoutController?.resetTimeoutOnce()
@@ -357,9 +373,10 @@ async function doRequest(
       } else if (timeoutMs > 0 && timeoutMs <= currentState.cumulativeBackOffTimeMs + delay) {
         requestReload(currentState, 'backoff-time')
       }
-    }
-    if (currentState.cumulativeRetryDueToNextRequestPolicy >= 100) {
-      requestReload(currentState, 'policy-limit')
+    } else if (process.env.IS_ANDROID && retries >= 3) {
+      // This is a local delay, not a provider backoff. Do not extend the
+      // segment timeout or consume the provider's three-wait allowance.
+      await waitForRetry(currentState.abortController.signal, policyRetryDelay(retries))
     }
     if (currentState.sabrStreamState.playerReloadRequested || currentState.abortController.signal.aborted) {
       throw createRecoverableNetworkError(ShakaError.Code.OPERATION_ABORTED, operationInputs.uri, operationInputs.requestType)

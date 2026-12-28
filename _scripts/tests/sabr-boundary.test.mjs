@@ -23,7 +23,7 @@ async function loadRequest () {
     load (url, context, next) {
       if (!url.endsWith('/SabrSchemePlugin.js')) return next(url, context)
       const module = next(url, { ...context, format: 'module' })
-      return { ...module, source: module.source + '\nexport { doRequest, requestReload }' }
+      return { ...module, source: module.source + '\nexport { doRequest, requestReload, policyRetryDelay }' }
     }
   })
   try {
@@ -33,7 +33,7 @@ async function loadRequest () {
   }
 }
 
-const { doRequest: request, requestReload } = await loadRequest()
+const { doRequest: request, requestReload, policyRetryDelay } = await loadRequest()
 
 function scenario (t, delay = 1000) {
   t.mock.timers.enable({ apis: ['setTimeout'] })
@@ -143,4 +143,57 @@ test('the timeout budget and policy ceiling end without an additional fetch', as
   await assert.rejects(request(op, next), { code: 2 })
   assert.deepEqual(events, ['backoff-requested', 'reload', 'reload'])
   assert.equal(fetch.mock.callCount(), 0)
+})
+
+test('pace repeated empty policy responses with a bounded Android budget', async t => {
+  const { state, op, fetch, events } = scenario(t, 0)
+  const env = process.env
+  try {
+    process.env = { ...env, IS_ANDROID: true, FT_SABR_DIAGNOSTICS: false }
+    let waited = 0
+    for (let i = 0; i <= 16; i++) {
+      state.cumulativeRetryDueToNextRequestPolicy = i
+      const pending = request(op, state)
+      if (i >= 3 && i < 16) {
+        const ms = policyRetryDelay(i)
+        waited += ms
+        t.mock.timers.tick(ms - 1)
+        assert.equal(fetch.mock.callCount(), i)
+        t.mock.timers.tick(1)
+      }
+      await assert.rejects(pending)
+      assert.equal(fetch.mock.callCount(), Math.min(i + 1, 16))
+    }
+    assert.equal(waited, 16750)
+    assert.deepEqual(events, ['reload'])
+    assert.equal(state.cumulativeBackOffRequested, 0)
+  } finally {
+    process.env = env
+  }
+})
+
+test('explicit provider delay takes precedence and cancelling local pacing stops fetch', async t => {
+  const { state, op, fetch, events } = scenario(t, 2500)
+  const env = process.env
+  try {
+    process.env = { ...env, IS_ANDROID: true, FT_SABR_DIAGNOSTICS: false }
+    state.cumulativeRetryDueToNextRequestPolicy = 6
+    const pending = request(op, state)
+    t.mock.timers.tick(2499)
+    assert.equal(fetch.mock.callCount(), 0)
+    t.mock.timers.tick(1)
+    await assert.rejects(pending)
+    assert.equal(fetch.mock.callCount(), 1)
+    assert.equal(state.cumulativeBackOffTimeMs, 2500)
+    state.sabrStreamState.nextRequestPolicy = {}
+    const next = request(op, state)
+    state.abortStatus.cancelled = true
+    state.abortController.abort()
+    t.mock.timers.tick(1500)
+    await assert.rejects(next, { code: 2 })
+    assert.equal(fetch.mock.callCount(), 1)
+    assert.deepEqual(events, ['backoff-requested'])
+  } finally {
+    process.env = env
+  }
 })
